@@ -15,6 +15,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         "copy": "Copy command",
         "open": "Open Claude",
         "show": "Show it",
+        "clean": "Clean up",
+        "dupe": "Quit the extra copy",
     ]
 
     func setup() {
@@ -31,6 +33,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let now = UNNotificationAction(identifier: "ACT", title: "Close it now", options: [.destructive])
         cats.insert(UNNotificationCategory(identifier: "auto", actions: [keep, now], intentIdentifiers: []))
         cats.insert(UNNotificationCategory(identifier: "done", actions: [], intentIdentifiers: []))
+        let keepThem = UNNotificationAction(identifier: "KEEP", title: "Keep them")
+        cats.insert(UNNotificationCategory(identifier: "autowt", actions: [keepThem], intentIdentifiers: []))
         center.setNotificationCategories(cats)
         center.requestAuthorization(options: [.alert, .sound]) { [weak self] ok, err in
             self?.authorized = ok
@@ -62,6 +66,17 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.add(UNNotificationRequest(identifier: requestID, content: content, trigger: nil))
     }
 
+    /// "Removing 3 finished worktrees in 30 minutes", with Keep them.
+    func postWorktreeHeadsUp(id: String, title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.userInfo = ["id": id]
+        content.threadIdentifier = "watcher-auto"
+        content.categoryIdentifier = "autowt"
+        center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+    }
+
     func withdraw(_ ids: [String]) {
         guard !ids.isEmpty else { return }
         center.removeDeliveredNotifications(withIdentifiers: ids)
@@ -84,7 +99,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         case .copyCommand: return "copy"
         case .openClaude: return "open"
         case .showApp: return "show"
-        case .none: return "info"
+        case .cleanDisk: return "clean"
+        case .stopDuplicate: return "dupe"
+        case .deleteSnapshots, .none: return "info"
         }
     }
 

@@ -4,10 +4,13 @@ import Foundation
 enum Shell {
     struct Result { let status: Int32; let output: String }
 
-    static func run(_ executable: String, _ args: [String], timeout: TimeInterval = 20) -> Result? {
+    static func run(_ executable: String, _ args: [String], timeout: TimeInterval = 20, cwd: String? = nil) -> Result? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = args
+        if let cwd { p.currentDirectoryURL = URL(fileURLWithPath: cwd) }
+        // Same priority as the caller: background checks (git over every worktree) stay out of your way.
+        p.qualityOfService = Thread.current.qualityOfService
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe

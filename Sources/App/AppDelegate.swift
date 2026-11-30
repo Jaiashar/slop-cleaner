@@ -53,9 +53,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.snapshotPopover(to: parts.first ?? NSTemporaryDirectory() + "demo.png") { self.state.exitDemo() }
                 return
             }
-            self.state.tab = mode == "automate" ? .automate : .now
+            self.state.tab = mode.hasPrefix("automate") ? .automate : .now
             self.state.uiQuery = parts.count > 2 ? parts[2] : ""
-            self.state.uiExpanded = []
+            // "automate-disk": just the leftover-files rules (they sit below the fold otherwise).
+            self.state.uiExpanded = mode == "automate-disk" ? [AutomateView.diskOnly] : []
             if parts.count > 2, !parts[2].isEmpty {
                 let q = parts[2]
                 if let t = self.state.things.first(where: { $0.title.localizedCaseInsensitiveContains(q)

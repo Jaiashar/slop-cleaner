@@ -17,6 +17,21 @@ final class Preferences: ObservableObject {
     @Published var autoHours: [String: Double] { didSet { d.set(autoHours, forKey: "autoHours") } }
     /// Things you said to keep running: thing id → until.
     @Published var autoKeep: [String: Date] { didSet { d.set(autoKeep, forKey: "autoKeep") } }
+    /// Leftover file kinds cleared automatically on each disk check (LeftoverKind raw values).
+    /// Until you change it: the rebuildable kinds are on, worktrees off (see `defaultDiskAuto`).
+    @Published var diskAuto: Set<String> { didSet { d.set(Array(diskAuto).sorted(), forKey: "diskAuto") } }
+    /// Repositories seen with worktrees, so they're still checked when nothing is running in them.
+    @Published var worktreeRepos: [String] { didSet { d.set(worktreeRepos, forKey: "worktreeRepos") } }
+    /// Worktrees you said to keep: path → until.
+    @Published var worktreeKeep: [String: Date] { didSet { d.set(worktreeKeep, forKey: "worktreeKeep") } }
+    /// Worktrees removed in the last 30 days, newest first, so any can be brought back.
+    @Published var removedWorktrees: [RemovedWorktree] {
+        didSet { d.set(try? JSONEncoder().encode(removedWorktrees), forKey: "removedWorktrees") }
+    }
+
+    static func defaultDiskAuto(saved: [String]?) -> Set<String> {
+        Set(saved ?? LeftoverKind.rebuildableKinds.map(\.rawValue))
+    }
 
     init() {
         sensitivity = Sensitivity(rawValue: d.string(forKey: "sensitivity") ?? "") ?? .normal
@@ -37,6 +52,41 @@ final class Preferences: ObservableObject {
         autoHours = hours
         let keep = d.dictionary(forKey: "autoKeep") as? [String: Date] ?? [:]
         autoKeep = keep.filter { $0.value > Date() }
+        diskAuto = Self.defaultDiskAuto(saved: d.stringArray(forKey: "diskAuto"))
+        worktreeRepos = d.stringArray(forKey: "worktreeRepos") ?? []
+        worktreeKeep = (d.dictionary(forKey: "worktreeKeep") as? [String: Date] ?? [:]).filter { $0.value > Date() }
+        let removed = d.data(forKey: "removedWorktrees").flatMap { try? JSONDecoder().decode([RemovedWorktree].self, from: $0) } ?? []
+        removedWorktrees = removed.filter { $0.at > Date().addingTimeInterval(-30 * 86400) }
+    }
+
+    func isDiskAuto(_ k: LeftoverKind) -> Bool { diskAuto.contains(k.rawValue) }
+    func setDiskAuto(_ k: LeftoverKind, _ on: Bool) { if on { diskAuto.insert(k.rawValue) } else { diskAuto.remove(k.rawValue) } }
+
+    func isKeptWorktree(_ path: String, now: Date = Date()) -> Bool { worktreeKeep[path].map { $0 > now } ?? false }
+    func keepWorktree(_ path: String, now: Date = Date()) { worktreeKeep[path] = now.addingTimeInterval(AutoClean.keepFor) }
+
+    func recordRemoved(_ items: [Leftover], now: Date = Date()) {
+        let new = items.filter { $0.kind == .finishedWorktrees && $0.repo != nil }.map { RemovedWorktree($0, at: now) }
+        guard !new.isEmpty else { return }
+        removedWorktrees = Array((new + removedWorktrees).filter { $0.at > now.addingTimeInterval(-30 * 86400) }.prefix(50))
+    }
+
+    func forgetRemoved(_ r: RemovedWorktree) { removedWorktrees.removeAll { $0 == r } }
+
+    // MARK: Disk space cleared, per day (kept apart from memory: they're different kinds of bytes).
+    @Published private(set) var diskCleaned: [String: Double] = UserDefaults.standard.dictionary(forKey: "diskCleaned") as? [String: Double] ?? [:]
+
+    func recordDiskCleaned(bytes: UInt64, now: Date = Date()) {
+        let k = Self.dayKey.string(from: now)
+        diskCleaned[k, default: 0] += Double(bytes)
+        diskCleaned = diskCleaned.filter { $0.key >= Self.dayKey.string(from: now.addingTimeInterval(-30 * 86400)) }
+        d.set(diskCleaned, forKey: "diskCleaned")
+    }
+
+    func diskCleanedThisWeek(_ now: Date = Date()) -> UInt64 {
+        (0..<7).reduce(UInt64(0)) { acc, i in
+            acc + UInt64(diskCleaned[Self.dayKey.string(from: now.addingTimeInterval(-Double(i) * 86400))] ?? 0)
+        }
     }
 
     // MARK: Cleaned today (count, bytes, CPU), kept per day.

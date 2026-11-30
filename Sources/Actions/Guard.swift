@@ -45,6 +45,30 @@ enum Guard {
         var sessionUsedAgo: TimeInterval? = nil   // Claude sessions: time since the Claude app last saw it used
         var ownerApp: String? = nil                // the open app it was started by, if any
         var parentSessionUsedAgo: TimeInterval? = nil  // started by a Claude session: when that session was last used
+        var olderCopyRunning = false               // a helper that must run once: an older copy of the same binary runs
+    }
+
+    /// Helpers that must only ever run once. Today just Xcode's DeviceHub
+    /// (/Applications/<Xcode>.app/Contents/Applications/DeviceHub.app/Contents/MacOS/DeviceHub): two copies keep
+    /// replacing each other's clipboard sync. Only the newer copy may be stopped, only from a click.
+    static func isSingleInstanceHelper(_ path: String) -> Bool {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        return parts.count == 9 && path.hasPrefix("/Applications/") && parts[2].hasSuffix(".app")
+            && path.hasSuffix("/Contents/Applications/DeviceHub.app/Contents/MacOS/DeviceHub")
+    }
+
+    /// Whether an older process runs the exact same binary.
+    static func olderCopyExists(pid: Int32, path: String) -> Bool {
+        guard let mine = ProcessSampler.startTime(of: pid) else { return false }
+        for kp in ProcessSampler.allProcs() {
+            let other = kp.kp_proc.p_pid
+            guard other > 1, other != pid else { continue }
+            var buf = [CChar](repeating: 0, count: 4096)
+            guard proc_pidpath(other, &buf, 4096) > 0, String(cString: buf) == path,
+                  let start = ProcessSampler.startTime(of: other), start < mine else { continue }
+            return true
+        }
+        return false
     }
 
     /// Apps you launch your own work from: what you start there is yours to stop.
@@ -54,7 +78,7 @@ enum Guard {
     /// Claude Code's own CLI lives inside a .app folder too, but it's a session, not part of an app.
     static func isClaudeCodeCLI(_ path: String) -> Bool { path.contains("/Claude/claude-code/") && path.hasSuffix("/claude") }
 
-    enum Kind { case signal, politeAppQuit }
+    enum Kind { case signal, politeAppQuit, duplicateHelper }
 
     /// nil = allowed. Otherwise the reason it's refused.
     static func refusal(_ f: Facts, kind: Kind, selfPID: Int32 = getpid()) -> String? {
@@ -62,6 +86,16 @@ enum Guard {
         if f.pid == selfPID { return "that's Slop Cleaner itself." }
         if f.uid != getuid() { return "it belongs to macOS or another user." }
         if neverNames.contains(f.name) { return "\(f.name) is something your Mac or your work depends on." }
+        // The one narrow exception to "never part of an app or Apple-signed": the newer copy of a helper that must
+        // run once, while an older copy keeps running. Everything else still applies.
+        if kind == .duplicateHelper {
+            guard isSingleInstanceHelper(f.path) else { return "only an extra copy of a run-once helper can be stopped this way." }
+            guard f.olderCopyRunning else { return "it's the copy your Mac is using (no older copy is running)." }
+            if f.isRegularApp { return "it's open as an app. Quit it yourself if you want it gone." }
+            if f.isFrontmost { return "you're using it right now." }
+            if f.externalClients > 0 { return "something is connected to it right now." }
+            return nil
+        }
         // Apple's own apps (/System/Applications: Notes, Activity Monitor...) may get a polite ⌘Q, nothing more.
         let appleApp = kind == .politeAppQuit && f.isRegularApp && f.path.hasPrefix("/System/Applications/")
         if !appleApp, neverPaths.contains(where: { f.path.hasPrefix($0) }) { return "it's part of macOS." }
@@ -118,6 +152,7 @@ enum Guard {
                       applePlatform: isApplePlatform(pid), isFrontmost: front, isRegularApp: regular,
                       externalClients: externalClients(of: pid))
         f.ownerApp = owningApp(of: pid)
+        if isSingleInstanceHelper(path) { f.olderCopyRunning = olderCopyExists(pid: pid, path: path) }
         f.parentSessionUsedAgo = parentSessionUsedAgo(of: pid)
         if name == "claude", let id = sessionID(of: pid) {
             let store = ClaudeSessionStore()

@@ -28,7 +28,7 @@ struct SettingsView: View {
 
             Section("General") {
                 Toggle("Open at login", isOn: Binding(get: { prefs.launchAtLogin }, set: { prefs.launchAtLogin = $0 }))
-                Text("Slop Cleaner only closes things by itself for the Automate rules you turn on, and warns you 5 minutes before. Everything else waits for you to press a button.")
+                Text("Slop Cleaner only closes things by itself for the Automate rules you turn on, and warns you 5 minutes before. Caches that rebuild themselves are cleared at each check (Automate → Leftover files); worktrees only if you turn that on, after a 30-minute heads-up. Everything else waits for you to press a button.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 

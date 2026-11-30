@@ -15,7 +15,8 @@ struct PopoverView: View {
 
             Picker("", selection: $state.tab) {
                 Text("Now").tag(PopoverTab.now)
-                Text(state.pendingAuto.isEmpty ? "Automate" : "Automate · \(state.pendingAuto.count)").tag(PopoverTab.automate)
+                let pending = state.pendingAuto.count + state.worktreeDue.count
+                Text(pending == 0 ? "Automate" : "Automate · \(pending)").tag(PopoverTab.automate)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -194,6 +195,11 @@ struct HeaderView: View {
                     .help("Swap is overflow memory kept on the SSD. A few GB is normal on a Mac and harmless while memory pressure is OK. It only slows things down when pressure is up.")
                 StatPill(symbol: "thermometer.medium", title: "Heat", value: s.thermalText,
                          tint: s.thermal == .nominal ? .green : s.thermal == .fair ? .yellow : .red)
+                let d = state.diskSpace
+                StatPill(symbol: "internaldrive", title: "Disk free", value: Format.bytes(d.free),
+                         tint: d.level >= 2 ? .red : d.level == 1 ? .orange : .green)
+                    .help("Free space on your Mac's disk, like Finder without purgeable space. "
+                          + (d.level >= 1 ? "It's getting low: see the cards below." : "Plenty of room."))
             }
         }
     }

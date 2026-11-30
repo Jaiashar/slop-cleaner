@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Asks the running Slop Cleaner to render its popover to a PNG.
-#   scripts/snapshot.sh [out.png] [now|automate|demo|demo-automate] [search text to expand]
+#   scripts/snapshot.sh [out.png] [now|automate|automate-disk|demo|demo-automate] [search text to expand]
 # "demo" modes render made-up data (for screenshots you can share).
 set -euo pipefail
 cd "$(dirname "$0")/.."

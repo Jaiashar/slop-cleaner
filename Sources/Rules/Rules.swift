@@ -66,6 +66,12 @@ enum SuggestedAction: Hashable {
     case openClaude
     /// Bring an app to the front (e.g. one that didn't quit, so you can see what it's asking).
     case showApp(pid: Int32)
+    /// Leftover files of these kinds (LeftoverKind raw values); each item is checked again right before it's deleted.
+    case cleanDisk(kinds: [String])
+    /// Time Machine's local snapshots. Only ever from a click.
+    case deleteSnapshots
+    /// The newer copy of a helper that must run only once (two Xcode DeviceHubs fight over the clipboard).
+    case stopDuplicate(pid: Int32, start: Date)
     case none
 
     var isDestructive: Bool {
@@ -157,6 +163,7 @@ enum Rules {
             }
         }
         if let s = claudePile(c, src) { out.append(s) }
+        if let s = duplicateHelper(c) { out.append(s) }
         if let s = memory(c) { out.append(s) }
         if let s = heat(c, existing: out) { out.append(s) }
         return out.sorted { ($0.severity, $1.title) > ($1.severity, $0.title) }
@@ -365,6 +372,28 @@ enum Rules {
             detail: "It looks like an agent tool (a browser or MCP server) whose session already ended. It's been idle for \(Format.duration(age)) and holds \(Format.bytes(t.memory)).",
             evidence: [Format.bytes(t.memory), "up \(Format.duration(age))", "no parent"],
             action: i.safety.action, actionTitle: "Quit it", notify: false, ignoreLabel: t.title)
+    }
+
+    /// Two copies of a helper that must run once, e.g. Xcode's DeviceHub: each syncs the clipboard with the
+    /// simulators, so they keep replacing what you copy and pasting can hang. Offers to quit the newer copy;
+    /// only ever from a click (never Sweep or Automate), and the Guard checks it's the newer one at that moment.
+    static let duplicateGrace: TimeInterval = 2 * 60
+
+    private static func duplicateHelper(_ c: RuleContext) -> Suggestion? {
+        let copies = c.things.flatMap(\.processes).filter { Guard.isSingleInstanceHelper($0.path) }
+        let byPath = Dictionary(grouping: copies, by: \.path)
+        guard let group = byPath.values.first(where: { $0.count >= 2 }) else { return nil }
+        let sorted = group.sorted { $0.startTime < $1.startTime }
+        guard let newest = sorted.last, c.now.timeIntervalSince(newest.startTime) >= duplicateGrace else { return nil }
+        let up = c.now.timeIntervalSince(newest.startTime)
+        return Suggestion(
+            id: "duplicate:DeviceHub", thingID: nil, severity: .suggest, symbol: "doc.on.clipboard",
+            title: group.count == 2 ? "Two copies of Xcode's DeviceHub are fighting over your clipboard"
+                                    : "\(group.count) copies of Xcode's DeviceHub are fighting over your clipboard",
+            detail: "Each copy syncs the clipboard with your simulators, so they keep replacing what you copy, and pasting can hang. Quitting the newest copy (started \(Format.ago(up))) fixes it; the first copy keeps working.",
+            evidence: ["\(group.count) copies", "newest up \(Format.duration(up))"],
+            action: .stopDuplicate(pid: newest.pid, start: newest.startTime), actionTitle: "Quit the extra copy",
+            notify: true, ignoreLabel: "Duplicate Xcode DeviceHub")
     }
 
     private static func memory(_ c: RuleContext) -> Suggestion? {

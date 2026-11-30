@@ -5,8 +5,14 @@ import SwiftUI
 struct AutomateView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var prefs: Preferences
+    /// Debug snapshots only (`scripts/snapshot.sh out.png automate-disk`): show just the leftover-files section.
+    static let diskOnly = "debug:disk-only"
 
     var body: some View {
+        if state.uiExpanded.contains(Self.diskOnly) { DiskAutoSection() } else { rules }
+    }
+
+    private var rules: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Sweep up what you've stopped using").font(.headline)
@@ -18,6 +24,8 @@ struct AutomateView: View {
             VStack(spacing: 8) {
                 ForEach(AutoCategory.allCases) { cat in AutoRuleRow(category: cat) }
             }
+
+            DiskAutoSection()
 
             if !state.pendingAuto.isEmpty {
                 SectionTitle("Closing soon", count: state.pendingAuto.count)

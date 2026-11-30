@@ -59,8 +59,11 @@ enum ActionRunner {
             let o = terminate(pid: pid, start: start, label: label, politeApp: false)
             return o.ok ? Outcome(ok: true, message: "Stopped “\(label)”. It's still in Claude and starts again when you open it.") : o
 
-        case .sweep:
-            return Outcome(ok: false, message: "A sweep runs item by item.")   // AppState handles it
+        case .sweep, .cleanDisk, .deleteSnapshots:
+            return Outcome(ok: false, message: "That runs item by item.")   // AppState handles these
+
+        case .stopDuplicate(let pid, let start):
+            return stopDuplicate(pid: pid, start: start, label: label)
 
         case .copyCommand(let cmd):
             DispatchQueue.main.sync {
@@ -114,6 +117,26 @@ enum ActionRunner {
         return Outcome(ok: false, message: "Asked \(label) to stop, but it's still running. It may be stuck; Activity Monitor can force-quit it.")
     }
 
+    /// The newer copy of a run-once helper (see Guard.isSingleInstanceHelper). It may ignore a polite stop
+    /// (Xcode's DeviceHub does), and the older copy does its job, so after 8 s it's stopped for good,
+    /// once the Guard has said yes a second time on fresh facts.
+    private static func stopDuplicate(pid: Int32, start: Date, label: String) -> Outcome {
+        func same() -> Bool { ProcessSampler.startTime(of: pid).map { abs($0.timeIntervalSince(start)) < 0.01 } ?? false }
+        guard same(), let facts = Guard.facts(pid: pid) else { return Outcome(ok: true, message: "The extra copy had already stopped.") }
+        if let why = Guard.refusal(facts, kind: .duplicateHelper) {
+            log("REFUSED by guard: \(facts.name) (pid \(pid)): \(why)")
+            return Outcome(ok: false, message: "Left it alone: \(why)")
+        }
+        _ = kill(pid, SIGTERM)
+        if waitForExit(pid, start: start, seconds: 8) { return Outcome(ok: true, message: "Quit the extra copy of DeviceHub. Copy and paste should behave now.") }
+        guard same(), let again = Guard.facts(pid: pid), Guard.refusal(again, kind: .duplicateHelper) == nil else {
+            return Outcome(ok: true, message: "The extra copy stopped.")
+        }
+        _ = kill(pid, SIGKILL)
+        if waitForExit(pid, start: start, seconds: 3) { return Outcome(ok: true, message: "Quit the extra copy of DeviceHub. Copy and paste should behave now.") }
+        return Outcome(ok: false, message: "The extra copy of DeviceHub didn't stop. Activity Monitor can force-quit it.")
+    }
+
     /// "Booted", "Shutdown", "Shutting Down"… from simctl, or nil if unknown.
     static func simulatorState(_ udid: String) -> String? {
         guard let out = Shell.run("/usr/bin/xcrun", ["simctl", "list", "-j", "devices"], timeout: 20)?.output,
@@ -135,6 +158,8 @@ enum ActionRunner {
     }
 
     static func log(_ line: String) {
+        // Unit tests act on throwaway files; keep them out of your real log.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
         let stamp = ISO8601DateFormatter().string(from: Date())
         let data = Data("\(stamp) \(line)\n".utf8)
         let url = logURL

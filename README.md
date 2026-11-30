@@ -31,6 +31,30 @@ When you work with AI coding agents, a lot gets left behind: an Android emulator
 - **Smart timing**: instead of one fixed number, it learns how you use each item (your usual breaks with it) and gives more time to anything you brought back after it was closed. What it costs while it waits caps the wait: something burning a core or more gets 2 hours at most, so an emulator you only come back to every other day doesn't idle at 7 cores in between. What it learns stays on your Mac.
 - **Answers "why are my fans loud?"**: when your Mac is warm or busy, it shows where the load comes from (work in progress like builds and agent sessions, devices and servers left running that nothing is using, macOS's own background jobs like Spotlight and Photos analysis, your apps), even when nothing is safe to clean.
 - **Flags apps that don't close**: if an app is asked to quit and stays open (usually it's asking about unsaved work), it shows up on the list with a "Show it" button.
+- **Clears leftover files** (see below): test recordings, build caches and finished git worktrees that agents leave behind, with a "Disk free" reading in the header and a card when space runs low.
+- **Fixes a fight over your clipboard**: when two copies of Xcode's DeviceHub run, each syncs the clipboard with your simulators, so what you copy gets replaced and pasting can hang. A card offers to quit the newer copy.
+
+## Leftover files
+
+Agents and dev tools leave files behind that nothing reads again. Slop Cleaner checks for six kinds every 30 minutes (worktrees every 6 hours). In Automate → Leftover files there are two switches:
+
+- **Clear caches and build leftovers** (on by default, with a checkbox per kind): the first five kinds below rebuild themselves, so they're cleared at each check without asking. At most 200 GB per check, oldest first; more than that at once would be unusual, so it goes in steps.
+- **Remove finished git worktrees** (off until you turn it on): a worktree is announced first ("Removing 3 finished worktrees in 30 minutes", with **Keep them**), every one listed has a **Keep** button (kept for 30 days), at most 10 go per check, and **Bring back** re-creates any removed in the last week, on its branch.
+
+Whatever isn't automatic shows up on one card in Now with a "Clean up" button.
+
+| Kind | Where, exactly | Left alone until |
+|---|---|---|
+| Test recordings inside simulators | `…/CoreSimulator/Devices/<UDID>/data/Containers/Data/InternalDaemon/<id>/tmp/Attachments/*`, only in Apple's test manager's container | 6 hours old |
+| Simulator clipboard temp files | `…/Devices/<UDID>/data/tmp/CoordinatedZipFile*` | 1 hour old |
+| Unused Gradle build cache | `~/.gradle/caches/build-cache-1/<32 hex>` (never its lock files) | unused by any build for a day |
+| Old Xcode build data | `~/Library/Developer/Xcode/DerivedData/<Project>-<hash>` | the project not opened or built for 3 days (Xcode's own record) |
+| Leftover app-update downloads | `~/Library/Caches/*.ShipIt`, 50 MB or more | untouched for 2 days |
+| Finished git worktrees | linked worktrees of repositories something on your Mac works in | see below |
+
+A worktree is removed (with `git worktree remove`, never `--force`) only when **all** of these hold: nothing is running in it and no Claude session used in the last 3 days works in it; it hasn't been checked out, committed to or switched in 24 hours; it has no changes and no new files; every ignored file is rebuildable (`node_modules`, build output, caches) or an exact copy of the main folder's (a copied `.env`); it holds no release build (`.aab`, `.ipa`, `.xcarchive`); its commit is on the remote; and its work is finished: its pull request was merged or closed, or it's merged into the default branch, or (with GitHub's `gh` signed in) it's pushed and untouched for a week. Locked worktrees, Codex's own and any named like a shared-device lock holder are skipped. Each removal is logged with the command that re-creates it.
+
+Everything is checked again right before it's deleted, on the file as it is at that moment: a plain path inside your home folder, not a link, yours, the exact shape above, and still unused. Time Machine snapshots holding space while the backup drive is away get their own card; those are only ever deleted from its button.
 
 ## Your apps are yours
 
