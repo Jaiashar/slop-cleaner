@@ -262,7 +262,9 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Async wrapper so sweeps can go one item at a time.
+    /// Async wrapper so sweeps can go one item at a time. Must stay on the main actor: without it, Swift runs an
+    /// async method on a background thread, and `act` changing `running` there could freeze the app for good.
+    @MainActor
     private func actAsync(on thingID: String, key: String, gate: Gate, label: String) async -> Bool {
         await withCheckedContinuation { cont in
             act(on: thingID, key: key, gate: gate, label: label, quiet: true) { cont.resume(returning: $0) }
