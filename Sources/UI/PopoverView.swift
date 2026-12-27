@@ -28,7 +28,10 @@ struct PopoverView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     if state.tab == .now {
-                        if state.uiQuery.isEmpty { WhyBusyView() }
+                        if state.uiQuery.isEmpty {
+                            WhyBusyView()
+                            DiskRecoveryView()
+                        }
                         if !state.uiQuery.isEmpty {
                             EmptyView()   // searching: just the results
                         } else if state.suggestions.isEmpty {
@@ -87,7 +90,7 @@ struct SectionTitle: View {
     }
 }
 
-/// "🧹 Slop Cleaner        Cleaned today: 4 · 9.1 GB"
+/// App title and the memory estimate for processes stopped.
 struct BrandRow: View {
     @EnvironmentObject var prefs: Preferences
 
@@ -102,11 +105,11 @@ struct BrandRow: View {
             let today = prefs.cleanedOn()
             let week = prefs.cleanedThisWeek()
             if today.count > 0 {
-                Text("Cleaned today: \(today.count) · \(Format.bytes(today.bytes))")
+                Text("Today: \(today.count) stopped · \(Format.bytes(today.bytes)) RAM")
                     .font(.caption).foregroundStyle(.secondary)
                     .help("This week: \(week.count) things, \(Format.bytes(week.bytes)) of memory freed.")
             } else if week.count > 0 {
-                Text("This week: \(week.count) · \(Format.bytes(week.bytes))").font(.caption).foregroundStyle(.secondary)
+                Text("This week: \(week.count) stopped · \(Format.bytes(week.bytes)) RAM").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -163,6 +166,8 @@ struct HeaderView: View {
 
     var body: some View {
         let s = state.stats
+        let d = state.diskSpace
+        let when = state.diskReading.at.formatted(date: .omitted, time: .standard)
         VStack(alignment: .leading, spacing: 12) {
             BrandRow()
             HStack(alignment: .bottom, spacing: 14) {
@@ -195,11 +200,14 @@ struct HeaderView: View {
                     .help("Swap is overflow memory kept on the SSD. A few GB is normal on a Mac and harmless while memory pressure is OK. It only slows things down when pressure is up.")
                 StatPill(symbol: "thermometer.medium", title: "Heat", value: s.thermalText,
                          tint: s.thermal == .nominal ? .green : s.thermal == .fair ? .yellow : .red)
-                let d = state.diskSpace
-                StatPill(symbol: "internaldrive", title: "Disk free", value: Format.bytes(d.free),
-                         tint: d.level >= 2 ? .red : d.level == 1 ? .orange : .green)
-                    .help("Free space on your Mac's disk, like Finder without purgeable space. "
-                          + (d.level >= 1 ? "It's getting low: see the cards below." : "Plenty of room."))
+                StatPill(symbol: "internaldrive", title: "Disk free", value: d.total > 0 ? DiskSpace.formatted(d.free) : "Unavailable",
+                         tint: d.total == 0 ? .secondary : d.level >= 2 ? .red : d.level == 1 ? .orange : .green)
+                    .help("Space currently free on the startup disk. Last measured at \(when).")
+            }
+            if d.total > 0 {
+                Text("Startup disk measured at \(when)")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
     }
@@ -351,6 +359,11 @@ struct WhyBusyView: View {
                         Spacer()
                         Text(Format.cores(r.cpu)).font(.callout).monospacedDigit().foregroundStyle(.secondary)
                     }
+                }
+                if state.backgroundSearches > 0 {
+                    let n = state.backgroundSearches
+                    Label("\(n) agent search\(n == 1 ? "" : "es") running at lower priority", systemImage: "gauge.with.dots.needle.33percent")
+                        .font(.caption.weight(.medium))
                 }
                 Text(footnote(rows: rows, throttling: throttling))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

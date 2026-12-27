@@ -10,6 +10,8 @@ enum AutoClean {
     /// At most this much of the rebuildable kinds per check. Far more than that at once would be unusual,
     /// so it goes in steps (oldest first) instead of all at once.
     static let maxBytesPerRun: UInt64 = 200 * 1_073_741_824
+    static let buildCleanupBelow: UInt64 = 80_000_000_000
+    static let buildBytesPerRun: UInt64 = 10_000_000_000
     /// "Keep" on a worktree lasts this long.
     static let keepFor: TimeInterval = 30 * 86400
 
@@ -50,6 +52,16 @@ enum AutoClean {
             out.append(l)
         }
         return out
+    }
+
+    static func buildPlan(_ items: [Leftover], free: UInt64) -> [Leftover] {
+        guard free < buildCleanupBelow else { return [] }
+        var remaining = buildBytesPerRun
+        return items.filter { $0.kind.isBuildCache }.sorted { $0.lastUsed < $1.lastUsed }.filter {
+            guard $0.bytes <= remaining else { return false }
+            remaining -= $0.bytes
+            return true
+        }
     }
 }
 

@@ -14,9 +14,22 @@ struct AutomateView: View {
 
     private var rules: some View {
         VStack(alignment: .leading, spacing: 16) {
+            Toggle(isOn: $prefs.lowerSearchPriority) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Lower search priority when busy").font(.callout.weight(.medium))
+                    Text("After 20 seconds at 90% CPU, busy searches from Claude Code and Codex run at lower priority. Normal priority returns below 75%.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if state.backgroundSearches > 0 {
+                        Text("Running at lower priority · \(state.backgroundSearches)").font(.caption)
+                    }
+                }
+            }
+            .toggleStyle(.switch).controlSize(.small).padding(10)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.quaternary.opacity(0.45)))
+
             VStack(alignment: .leading, spacing: 4) {
                 Text("Sweep up what you've stopped using").font(.headline)
-                Text("Slop Cleaner counts time since something was last used, not since it opened. Smart picks a time for each item from how you use it, and gives more time to anything you've wanted back. It never closes anything in use, reserved or being driven, and it warns you 5 minutes before.")
+                Text("Smart learns how long you usually leave each item idle. You get a five-minute warning before it closes anything. Reserved devices and active work stay open.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -99,7 +99,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         case .copyCommand: return "copy"
         case .openClaude: return "open"
         case .showApp: return "show"
-        case .cleanDisk: return "clean"
+        case .cleanDisk(let kinds): return kinds.contains(LeftoverKind.finishedWorktrees.rawValue) ? "info" : "clean"
         case .stopDuplicate: return "dupe"
         case .deleteSnapshots, .none: return "info"
         }

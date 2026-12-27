@@ -193,6 +193,35 @@ final class WorktreeTests: XCTestCase {
         XCTAssertFalse(try git(["worktree", "list"], in: main).contains(done), "removed through git, not just deleted")
     }
 
+    func testDeletedRemoteBranchIsNotPublicationProof() throws {
+        let wt = try worktree("old-tip")
+        try git(["switch", "-qc", "finished-topic"], in: wt)
+        try write(wt + "/README.md", "new topic\n")
+        try git(["commit", "-qam", "topic"], in: wt)
+        try git(["push", "-q", "origin", "finished-topic"], in: wt)
+        let topic = entry(wt)
+        XCTAssertTrue(Worktrees.published(topic, repo: main, heads: Worktrees.originHeads(main), prs: .init()))
+
+        // Leave the stale tracking ref in place, as it would be after a deletion from another clone.
+        try git(["--git-dir", root + "/origin.git", "update-ref", "-d", "refs/heads/finished-topic"], in: main)
+        let live = Worktrees.originHeads(main)
+        XCTAssertNotNil(live["main"])
+        XCTAssertNil(live["finished-topic"])
+        XCTAssertEqual(try git(["rev-parse", "origin/finished-topic"], in: main).trimmed, topic.head)
+        XCTAssertFalse(Worktrees.published(topic, repo: main, heads: live, prs: .init()))
+    }
+
+    func testCleanerKeepsACheckoutThatChangedSinceReview() throws {
+        let wt = try worktree("reviewed")
+        guard case .remove(let reviewed) = verdict(wt) else { return XCTFail("finished") }
+        try git(["switch", "-qc", "new-work"], in: wt)
+        let out = DiskCleaner.remove([reviewed], paths: DiskPaths(home: root), now: later,
+                                     worktreeContext: ctx(), prs: [main: .init()])
+        XCTAssertTrue(out.removed.isEmpty)
+        XCTAssertEqual(out.refused.first?.why, "its checkout changed since the scan.")
+        XCTAssertTrue(fm.fileExists(atPath: wt))
+    }
+
     func testARemovedWorktreeCanBeBroughtBack() throws {
         let wt = root + "/feature-back"
         try git(["worktree", "add", "-q", "-b", "feature-back", wt, "origin/main"], in: main)
@@ -216,5 +245,32 @@ final class WorktreeTests: XCTestCase {
         let wt = try worktree("found")
         let repos = Worktrees.discoverRepos(cwds: [wt + "/sub"], saved: [], home: root)
         XCTAssertEqual(repos, [main])
+    }
+}
+
+extension WorktreeTests {
+    func testKeepDuringRecheckCancelsRemoval() throws {
+        let wt = try worktree("kept")
+        guard case .remove(let reviewed) = verdict(wt) else { return XCTFail("expected candidate") }
+        var checked = false
+        let out = DiskCleaner.remove([reviewed], paths: DiskPaths(home: root), now: later,
+                                     worktreeContext: ctx(), prs: [main: .init()], stillAllowed: { _ in
+            checked = true
+            return false
+        })
+        XCTAssertTrue(checked)
+        XCTAssertTrue(out.removed.isEmpty)
+        XCTAssertTrue(fm.fileExists(atPath: wt))
+    }
+
+    func testManagedCheckoutIsExcludedBeforeAnyFilesystemCheck() {
+        let entry = Worktrees.Entry(path: root + "/Documents/Codex/unused")
+        XCTAssertEqual(Worktrees.check(entry, repo: main, prs: .init(), ctx: ctx()), .keep("Codex manages it"))
+    }
+
+    func testIgnoredLinkIsNotAnIndependentCopy() throws {
+        let wt = try worktree("linked")
+        try fm.createSymbolicLink(atPath: wt + "/.env", withDestinationPath: main + "/.env")
+        XCTAssertNotNil(keepReason(verdict(wt)))
     }
 }

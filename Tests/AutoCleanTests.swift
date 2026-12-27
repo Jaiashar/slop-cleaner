@@ -62,10 +62,42 @@ final class AutoCleanTests: XCTestCase {
         XCTAssertEqual(AutoClean.capped(huge).count, 1, "a single big item still moves forward")
     }
 
-    func testOnlyRebuildableKindsAreOnByDefault() {
-        XCTAssertEqual(Preferences.defaultDiskAuto(saved: nil), Set(LeftoverKind.rebuildableKinds.map(\.rawValue)))
+    func testOnlyBuildCachesAreOnByDefault() {
+        XCTAssertEqual(Preferences.defaultDiskAuto(saved: nil), Set(["gradleCache", "androidBuild", "derivedData", "temporaryBuild"]))
         XCTAssertFalse(Preferences.defaultDiskAuto(saved: nil).contains(LeftoverKind.finishedWorktrees.rawValue))
         XCTAssertEqual(Preferences.defaultDiskAuto(saved: []), [], "once you turn things off, they stay off")
+    }
+
+    func testAutomaticBuildCleanupRunsOnlyWithLowSpaceAndLimitsEachPass() {
+        let android = Leftover(kind: .androidBuild, path: "/android", bytes: 8_000_000_000, lastUsed: now)
+        let xcode = Leftover(kind: .derivedData, path: "/xcode", bytes: 6_000_000_000, lastUsed: now.addingTimeInterval(-1))
+        let temporary = Leftover(kind: .temporaryBuild, path: "/temporary", bytes: 4_000_000_000, lastUsed: now)
+        let other = Leftover(kind: .updaterDownloads, path: "/other", bytes: 1, lastUsed: now)
+        let found = [android, xcode, temporary, other, wt("finished")]
+        XCTAssertTrue(AutoClean.buildPlan(found, free: 80_000_000_000).isEmpty)
+        XCTAssertEqual(AutoClean.buildPlan(found, free: 79_999_999_999), [xcode, temporary])
+    }
+
+    func testGradleMaintenanceHonorsToggleThresholdAndLastRun() {
+        let low = DiskSpace(free: 18_000_000_000, total: 2_000_000_000_000)
+        let recovered = DiskSpace(free: AutoClean.buildCleanupBelow, total: low.total)
+        XCTAssertTrue(GradleCacheMaintenance.isDue(enabled: true, space: low, lastRun: nil, now: now))
+        XCTAssertFalse(GradleCacheMaintenance.isDue(enabled: false, space: low, lastRun: nil, now: now))
+        XCTAssertFalse(GradleCacheMaintenance.isDue(enabled: true, space: recovered, lastRun: nil, now: now))
+        XCTAssertFalse(GradleCacheMaintenance.isDue(enabled: true, space: DiskSpace(), lastRun: nil, now: now))
+        XCTAssertFalse(GradleCacheMaintenance.isDue(enabled: true, space: low, lastRun: now, now: now))
+        let due = now.addingTimeInterval(GradleCacheMaintenance.interval)
+        XCTAssertTrue(GradleCacheMaintenance.isDue(enabled: true, space: low, lastRun: now, now: due))
+    }
+
+    func testGradleMaintenanceDefersWhileADaemonIsBusyOrUnaccountedFor() {
+        let status = "PID STATUS INFO\n101 IDLE 8.13\n102 STOPPED (by user or operating system)"
+        XCTAssertTrue(GradleCacheMaintenance.allDaemonsIdle(status, livePIDs: [101]))
+        XCTAssertFalse(GradleCacheMaintenance.allDaemonsIdle(status, livePIDs: [101, 103]))
+        XCTAssertFalse(GradleCacheMaintenance.allDaemonsIdle(status + "\n103 BUSY 8.13", livePIDs: [101, 103]))
+        XCTAssertFalse(GradleCacheMaintenance.allDaemonsIdle(status + "\n103 UNKNOWN 8.13", livePIDs: [101, 103]))
+        XCTAssertTrue(GradleCacheMaintenance.allDaemonsIdle("No Gradle daemons are running.", livePIDs: []))
+        XCTAssertFalse(GradleCacheMaintenance.allDaemonsIdle("Unexpected command output", livePIDs: []))
     }
 
     func testTheNowCardLeavesAutomaticKindsAndKeptWorktreesOut() {

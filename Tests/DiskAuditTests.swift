@@ -9,14 +9,13 @@ final class DiskAuditTests: XCTestCase {
         let now = Date()
         let items = DiskScanner(now: now).scan()
         let ctx = Worktrees.liveContext(now: now)
-        let repos = Worktrees.discoverRepos(cwds: ctx.cwds, saved: UserDefaults(suiteName: "io.github.jaiashar.slopcleaner")?
-            .stringArray(forKey: "worktreeRepos") ?? [])
+        let repos = Worktrees.discoverRepos(cwds: ctx.cwds, saved: UserDefaults.standard.stringArray(forKey: "worktreeRepos") ?? [])
         let w = Worktrees.scan(repos: repos, ctx: ctx)
         let space = DiskSpace.full()
-        let tm = DiskScanner.timeMachine()
+        let tm = TimeMachineDiskStatus.read()
 
         var lines = ["free \(Format.bytes(space.free)) of \(Format.bytes(space.total)), purgeable \(Format.bytes(space.purgeable))",
-                     "time machine: \(tm.snapshots) local snapshots, backup drive missing: \(tm.driveMissing)",
+                     "time machine: \(tm.description) Backup drive missing: \(tm.backupDriveMissing)",
                      "repos: \(repos.joined(separator: ", "))", ""]
         for k in LeftoverKind.allCases {
             let mine = (items + w.items).filter { $0.kind == k }
@@ -34,8 +33,10 @@ final class DiskAuditTests: XCTestCase {
         }
         // Hard expectations, whatever this Mac holds.
         for l in items + w.items {
-            XCTAssertTrue(l.path.hasPrefix(NSHomeDirectory() + "/"), l.path)
-            XCTAssertNil(DiskCleaner.refusal(l, paths: DiskPaths(), now: now), "found but the cleaner would refuse: \(l.path)")
+            let paths = DiskPaths()
+            let isScratchBuild = l.kind == .temporaryBuild && l.path.hasPrefix(paths.claudeScratch + "/")
+            XCTAssertTrue(l.path.hasPrefix(paths.home + "/") || isScratchBuild, l.path)
+            XCTAssertNil(DiskCleaner.refusal(l, paths: paths, now: now), "found but the cleaner would refuse: \(l.path)")
             XCTAssertFalse(l.path.contains("/.codex/"), "Codex's own worktrees are never candidates")
         }
         let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("disk-audit.txt")

@@ -28,7 +28,8 @@ When you work with AI coding agents, a lot gets left behind: an Android emulator
 - **Last used, for everything**: last in front for apps, last client for servers, last driven for emulators, last activity for Claude sessions. When it hasn't seen something used, it says "since Slop Cleaner started", never more than it knows.
 - **Sweep**: one button cleans everything on the list that's safe right now. It never includes your apps.
 - **Automate**: optionally close things after they've gone *unused* (not just open) for a while, with a 5-minute heads-up and a "Keep it running" button.
-- **Smart timing**: instead of one fixed number, it learns how you use each item (your usual breaks with it) and gives more time to anything you brought back after it was closed. What it costs while it waits caps the wait: something burning a core or more gets 2 hours at most, so an emulator you only come back to every other day doesn't idle at 7 cores in between. What it learns stays on your Mac.
+- **Smart timing**: instead of one fixed number, it learns how you use each item (your usual breaks with it) and gives more time to anything you brought back after it was closed. For a headless Android emulator using at least four cores for most of the last five minutes, Smart warns after ten unused minutes and shuts it down five minutes later if it is still busy and safe to close. Reservations, active clients, Keep and fixed timers still take precedence. What it learns stays on your Mac.
+- **Lower search priority when busy** is optional in Automate. After 20 seconds at 90% CPU, Slop Cleaner lowers the macOS scheduling priority of busy grep, rg, git log and git grep commands from the Claude and Codex desktop apps. It restores priority below 75% CPU, when switched off or on normal quit. These searches can take longer. Builds, tests and parent sessions keep their priority.
 - **Answers "why are my fans loud?"**: when your Mac is warm or busy, it shows where the load comes from (work in progress like builds and agent sessions, devices and servers left running that nothing is using, macOS's own background jobs like Spotlight and Photos analysis, your apps), even when nothing is safe to clean.
 - **Flags apps that don't close**: if an app is asked to quit and stays open (usually it's asking about unsaved work), it shows up on the list with a "Show it" button.
 - **Clears leftover files** (see below): test recordings, build caches and finished git worktrees that agents leave behind, with a "Disk free" reading in the header and a card when space runs low.
@@ -36,23 +37,29 @@ When you work with AI coding agents, a lot gets left behind: an Android emulator
 
 ## Leftover files
 
-Agents and dev tools leave files behind that nothing reads again. Slop Cleaner checks for six kinds every 30 minutes (worktrees every 6 hours). In Automate → Leftover files there are two switches:
+Agents and dev tools leave files behind that nothing reads again. Slop Cleaner normally checks caches every 30 minutes and Git worktrees every six hours. When space is low, it checks caches every ten minutes and worktrees hourly. Scheduled checks wait if the CPU is busy. Automate → Leftover files has two switches.
 
-- **Clear caches and build leftovers** (on by default, with a checkbox per kind): the first five kinds below rebuild themselves, so they're cleared at each check without asking. At most 200 GB per check, oldest first; more than that at once would be unusual, so it goes in steps.
+- **Clear caches and build leftovers** has a checkbox for each kind. By default, Slop Cleaner clears up to 10 GB of eligible Android and Xcode intermediates, temporary simulator builds and Gradle build cache entries per check when physical free space falls below 80 GB. It checks for active builds, open files and shared QA locks before clearing. Release artifacts are kept. Test recordings, simulator temp files and app-update downloads are opt-in.
 - **Remove finished git worktrees** (off until you turn it on): a worktree is announced first ("Removing 3 finished worktrees in 30 minutes", with **Keep them**), every one listed has a **Keep** button (kept for 30 days), at most 10 go per check, and **Bring back** re-creates any removed in the last week, on its branch.
 
-Whatever isn't automatic shows up on one card in Now with a "Clean up" button.
+Below 80 GB free, **Unused Gradle build cache** also enables Gradle's own cache maintenance. It expires generated caches after three idle days and runs at most once every six hours. Slop Cleaner checks for active builds, shared QA locks, open cache files and Gradle daemon status before launching the cached Gradle distribution offline. The Gradle section reports the last pass and its measured change in free space.
+
+The "Clean up files" button in Now leaves Git worktrees alone. Review those in Automate. After cleanup, Now and Automate show the size of the files removed and the measured change in physical free space. The same view shows local Time Machine snapshots, macOS's reclaimable estimate for the volume and the latest automatic purge reported by macOS.
 
 | Kind | Where, exactly | Left alone until |
 |---|---|---|
 | Test recordings inside simulators | `…/CoreSimulator/Devices/<UDID>/data/Containers/Data/InternalDaemon/<id>/tmp/Attachments/*`, only in Apple's test manager's container | 6 hours old |
 | Simulator clipboard temp files | `…/Devices/<UDID>/data/tmp/CoordinatedZipFile*` | 1 hour old |
-| Unused Gradle build cache | `~/.gradle/caches/build-cache-1/<32 hex>` (never its lock files) | unused by any build for a day |
-| Old Xcode build data | `~/Library/Developer/Xcode/DerivedData/<Project>-<hash>` | the project not opened or built for 3 days (Xcode's own record) |
-| Leftover app-update downloads | `~/Library/Caches/*.ShipIt`, 50 MB or more | untouched for 2 days |
+| Unused Gradle build cache | `~/.gradle/caches/build-cache-1/<32 hex>` | a day without use, while the cache lock is available |
+| Old Android build intermediates | Git-ignored compiler output under `android-native/<module>/build` in idle linked worktrees | three days without checkout or build activity |
+| Old Xcode build data | Compiler intermediates and caches within a project's `DerivedData` | three days without project or build activity |
+| Temporary simulator build output | Recognized Xcode cache folders, static libraries and ad-hoc signed simulator debug apps in Claude scratch sessions | two days without activity, with no open references to the session |
+| Leftover app-update downloads | `~/Library/Caches/*.ShipIt`, 50 MB or more, excluding Chrome and Chromium | untouched for 2 days |
 | Finished git worktrees | linked worktrees of repositories something on your Mac works in | see below |
 
-A worktree is removed (with `git worktree remove`, never `--force`) only when **all** of these hold: nothing is running in it and no Claude session used in the last 3 days works in it; it hasn't been checked out, committed to or switched in 24 hours; it has no changes and no new files; every ignored file is rebuildable (`node_modules`, build output, caches) or an exact copy of the main folder's (a copied `.env`); it holds no release build (`.aab`, `.ipa`, `.xcarchive`); its commit is on the remote; and its work is finished: its pull request was merged or closed, or it's merged into the default branch, or (with GitHub's `gh` signed in) it's pushed and untouched for a week. Locked worktrees, Codex's own and any named like a shared-device lock holder are skipped. Each removal is logged with the command that re-creates it.
+In **Automate → Leftover files**, expand the finished worktrees list to review the full batch. Its removal button applies only to the reviewed worktrees. Worktree scans run separately from cache checks and wait for lower CPU usage when scheduled automatically. If you opt in to automatic worktree cleanup, it runs below 80 GB free after a 30-minute heads-up.
+
+Slop Cleaner removes linked worktrees with ordinary `git worktree remove`. It checks for running processes, open files and recent Claude sessions. It preserves locked or Codex-managed worktrees, potential shared-device use, Git activity in the last day, local changes, unique ignored files and packaged builds. It verifies the commit using live remote refs or the exact head of a finished pull request. Each removal is logged with the command that re-creates the checkout.
 
 Everything is checked again right before it's deleted, on the file as it is at that moment: a plain path inside your home folder, not a link, yours, the exact shape above, and still unused. Time Machine snapshots holding space while the backup drive is away get their own card; those are only ever deleted from its button.
 
@@ -117,7 +124,7 @@ defaults delete io.github.jaiashar.slopcleaner
 
 ## Privacy
 
-Everything stays on your Mac. Slop Cleaner makes no network connections. It reads process information from macOS, and, if you use the Claude desktop app, that app's local session records (read-only) to show session names and when they were last used. Its own data (an action log, recent history and learned habits) lives in `~/Library/Application Support/Slop Cleaner/`.
+Slop Cleaner stores its history on your Mac. Worktree checks can use the GitHub CLI to look up pull requests and Git to verify commits against the configured origin before removal. It reads process information from macOS, and, if you use the Claude desktop app, that app's local session records (read-only) to show session names and when they were last used. Its own data (an action log, recent history and learned habits) lives in `~/Library/Application Support/Slop Cleaner/`.
 
 ## Notes
 
@@ -129,7 +136,7 @@ Everything stays on your Mac. Slop Cleaner makes no network connections. It read
 ## For developers
 
 ```bash
-./scripts/build.sh test        # 51 unit tests, including the safety guard checked against real system processes
+./scripts/build.sh test        # run all tests, including read-only process and disk audits
 ./scripts/snapshot.sh out.png  # render the running app's popover to a PNG ("demo" renders made-up data)
 ./scripts/make-icon.sh         # regenerate the app icon
 ```

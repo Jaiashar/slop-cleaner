@@ -41,7 +41,7 @@ enum HeatSource: Int, CaseIterable {
         switch t.kind {
         case .androidEmulator, .iosSimulator, .devServer, .buildDaemon:
             // A device nobody drives, or a server nobody connects to, isn't work in progress.
-            if let u = insight?.usage, !u.inUseNow, u.idleFor >= leftOnAfter { return .leftOn }
+            if let i = insight, i.safety.verdict == .safe, !i.usage.inUseNow, i.usage.idleFor >= leftOnAfter { return .leftOn }
             return .work
         case .claudeSession, .testRun:
             return .work
@@ -50,7 +50,7 @@ enum HeatSource: Int, CaseIterable {
         case .system:
             return .macOS
         case .process:
-            if t.ownerID != nil || (t.origin ?? "").contains("Claude session") || (t.origin ?? "").hasPrefix("Started from your terminal") {
+            if t.ownerID != nil || t.originApp == "claude" || t.originApp == "Codex" || (t.origin ?? "").contains("Claude session") || (t.origin ?? "").hasPrefix("Started from your terminal") {
                 return .work
             }
             let path = t.root.path
