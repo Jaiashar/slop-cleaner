@@ -107,7 +107,8 @@ struct SuggestionCard: View {
     /// Quitting a plain process gets a second click; shutting down a device (snapshot saved) doesn't.
     private var needsConfirm: Bool {
         switch suggestion.action {
-        case .terminate, .quitApp, .cleanDisk, .deleteSnapshots: return true
+        case .cleanDisk(let kinds): return kinds != [LeftoverKind.finishedWorktrees.rawValue]
+        case .terminate, .quitApp, .deleteSnapshots: return true
         default: return false
         }
     }

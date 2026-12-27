@@ -68,6 +68,22 @@ final class History {
         return n == 0 ? nil : sum / Double(n)
     }
 
+    /// CPU samples describe the preceding interval. Count wall time so opening the
+    /// popover or refreshing repeatedly cannot turn a short spike into a long one.
+    func sustainedCPU(_ id: String, atLeast threshold: Double, for window: TimeInterval, now: Date) -> Bool {
+        guard let points = series[id], let last = points.last, last.t == now else { return false }
+        var end = last
+        var hot: TimeInterval = 0
+        let start = now.addingTimeInterval(-window)
+        for previous in points.dropLast().reversed() {
+            guard end.t.timeIntervalSince(previous.t) <= 30 else { return false } // sleep or sampling gap
+            if end.cpu >= threshold { hot += end.t.timeIntervalSince(max(previous.t, start)) }
+            if previous.t <= start { return hot >= window * 0.8 }
+            end = previous
+        }
+        return false
+    }
+
     func observed(_ id: String, now: Date) -> TimeInterval {
         guard let f = firstSeen[id] else { return 0 }
         return now.timeIntervalSince(f)

@@ -16,7 +16,11 @@ struct DiskScanner {
             case .testAttachments: out += testAttachments()
             case .simulatorTemp: out += simulatorTemp()
             case .gradleCache: out += gradleCache()
+            case .androidBuild: break           // Android builds need the registered worktrees
             case .derivedData: out += derivedData()
+            case .temporaryBuild:
+                let temporary = TemporaryBuilds(paths: paths, now: now)
+                out += temporary.candidates().compactMap { make(.temporaryBuild, $0) }
             case .updaterDownloads: out += updaterDownloads()
             case .finishedWorktrees: break      // Worktrees.scan, on its own slower schedule
             }
@@ -59,7 +63,17 @@ struct DiskScanner {
     /// <Caches>/<bundle id>.ShipIt
     func isUpdaterDownload(_ path: String) -> Bool {
         let c = components(path, under: paths.caches)
-        return c.count == 1 && c[0].hasSuffix(".ShipIt") && c[0].count > ".ShipIt".count
+        guard c.count == 1 else { return false }
+        let name = c[0].lowercased()
+        return !name.hasPrefix("com.google.chrome") && !name.hasPrefix("org.chromium")
+            && c[0].hasSuffix(".ShipIt") && name.count > ".shipit".count
+    }
+
+    func derivedDataProject(_ path: String) -> String? {
+        let c = components(path, under: paths.derivedData)
+        guard c.count >= 2, BuildCleanup.xcodeFolders.contains(c.dropFirst().joined(separator: "/")) else { return nil }
+        let project = paths.derivedData + "/" + c[0]
+        return isDerivedDataFolder(project) ? project : nil
     }
 
     func matchesShape(_ kind: LeftoverKind, _ path: String) -> Bool {
@@ -67,7 +81,9 @@ struct DiskScanner {
         case .testAttachments: return isTestAttachment(path)
         case .simulatorTemp: return isSimulatorTemp(path)
         case .gradleCache: return isGradleEntry(path)
-        case .derivedData: return isDerivedDataFolder(path)
+        case .androidBuild: return BuildCleanup.worktreeRoot(path) != nil
+        case .derivedData: return derivedDataProject(path) != nil
+        case .temporaryBuild: return TemporaryBuilds(paths: paths, now: now).location(path) != nil
         case .updaterDownloads: return isUpdaterDownload(path)
         case .finishedWorktrees: return Worktrees.isLinkedWorktree(path)
         }
@@ -76,16 +92,14 @@ struct DiskScanner {
     /// When it was last used, by the most reliable signal each kind has. nil = can't tell (then it's never removed).
     func lastUsed(_ kind: LeftoverKind, _ path: String) -> Date? {
         switch kind {
-        case .testAttachments, .simulatorTemp, .gradleCache:
-            // Written once; Gradle also touches an entry each time a build uses it.
+        case .testAttachments, .simulatorTemp:
             return mtime(path)
-        case .derivedData:
-            // Xcode records when it last opened or built the project here.
-            let plist = path + "/info.plist"
-            if let d = NSDictionary(contentsOfFile: plist), let last = d["LastAccessedDate"] as? Date {
-                return max(last, mtime(plist) ?? .distantPast)
-            }
-            return newest(path)
+        case .gradleCache:
+            var st = stat()
+            guard lstat(path, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1 else { return nil }
+            return max(BuildCleanup.date(st.st_mtimespec), BuildCleanup.date(st.st_atimespec))
+        case .androidBuild, .derivedData, .temporaryBuild:
+            return buildInfo(kind, path)?.lastUsed
         case .updaterDownloads:
             return newest(path)
         case .finishedWorktrees:
@@ -125,14 +139,51 @@ struct DiskScanner {
     }
 
     func derivedData() -> [Leftover] {
-        list(paths.derivedData).compactMap { name -> Leftover? in
-            let p = paths.derivedData + "/" + name
-            guard var l = make(.derivedData, p) else { return nil }
-            if let ws = NSDictionary(contentsOfFile: p + "/info.plist")?["WorkspacePath"] as? String {
-                l.note = (ws as NSString).lastPathComponent
+        list(paths.derivedData).flatMap { name in
+            BuildCleanup.xcodeFolders.compactMap { sub in
+                make(.derivedData, paths.derivedData + "/" + name + "/" + sub)
             }
-            return l
         }
+    }
+
+    func androidBuilds(repos: [String], context: Worktrees.Context) -> [Leftover] {
+        var out: [Leftover] = []
+        for repo in repos {
+            for entry in Worktrees.list(repo: repo) {
+                guard !Worktrees.managedByApps.contains(where: { entry.path.contains($0.marker) }) else { continue }
+                let project = entry.path + "/android-native"
+                guard BuildCleanup.unredirected(project),
+                      BuildCleanup.eligible(entry, repo: repo, paths: paths, context: context) else { continue }
+                for name in list(project) where !name.hasPrefix(".") {
+                    let module = project + "/" + name
+                    guard ["/build.gradle.kts", "/build.gradle"].contains(where: { fm.fileExists(atPath: module + $0) }) else { continue }
+                    let build = module + "/build/"
+                    let folders = BuildCleanup.androidFolders + BuildCleanup.androidStages.map { "intermediates/" + $0 }
+                    for folder in folders {
+                        if var item = make(.androidBuild, build + folder), BuildCleanup.ignored(item.path, in: entry.path) {
+                            item.repo = repo
+                            out.append(item)
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private func buildInfo(_ kind: LeftoverKind, _ path: String) -> (lastUsed: Date, bytes: UInt64)? {
+        if kind == .temporaryBuild { return TemporaryBuilds(paths: paths, now: now).info(path) }
+        let cutoff = now.addingTimeInterval(-kind.minIdle)
+        if kind == .derivedData {
+            guard let project = derivedDataProject(path) else { return nil }
+            let plist = project + "/info.plist"
+            guard BuildCleanup.unredirected(plist),
+                  let m = mtime(plist), let info = NSDictionary(contentsOfFile: plist),
+                  let accessed = info["LastAccessedDate"] as? Date, max(m, accessed) <= cutoff,
+                  let tree = BuildCleanup.oldTree(path, since: cutoff) else { return nil }
+            return (max(m, accessed, tree.lastUsed), tree.bytes)
+        }
+        return BuildCleanup.oldTree(path, since: cutoff)
     }
 
     func updaterDownloads() -> [Leftover] {
@@ -147,20 +198,16 @@ struct DiskScanner {
         guard matchesShape(kind, path) else { return nil }
         var st = stat()
         guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK, st.st_uid == getuid() else { return nil }
+        do {
+            var home = stat()
+            guard BuildCleanup.unredirected(path), stat(paths.home, &home) == 0, home.st_dev == st.st_dev else { return nil }
+        }
+        if kind == .androidBuild || kind == .derivedData || kind == .temporaryBuild {
+            guard let info = buildInfo(kind, path), info.bytes > 0 else { return nil }
+            return Leftover(kind: kind, path: path, bytes: info.bytes, lastUsed: info.lastUsed)
+        }
         guard let used = lastUsed(kind, path), now.timeIntervalSince(used) >= kind.minIdle else { return nil }
         return Leftover(kind: kind, path: path, bytes: DiskSize.of(path), lastUsed: used)
-    }
-
-    // MARK: - Time Machine
-
-    /// Local snapshots on this Mac, and whether Time Machine's backup drive is out of reach.
-    static func timeMachine() -> (snapshots: Int, driveMissing: Bool) {
-        let snaps = Shell.run("/usr/bin/tmutil", ["listlocalsnapshots", "/"], timeout: 30)?.output ?? ""
-        let count = snaps.components(separatedBy: "\n").filter { $0.contains("com.apple.TimeMachine.") }.count
-        let dest = Shell.run("/usr/bin/tmutil", ["destinationinfo"], timeout: 30)?.output ?? ""
-        let hasDestination = dest.contains("ID ") || dest.contains("Name ")
-        let missing = hasDestination && !dest.contains("Mount Point")
-        return (count, missing)
     }
 
     // MARK: - Helpers

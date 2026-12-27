@@ -12,7 +12,10 @@ struct DiskAutoSection: View {
                 SectionTitle("Leftover files")
                 if state.diskScanning {
                     ProgressView().controlSize(.mini)
-                    Text("Checking…").font(.caption).foregroundStyle(.secondary)
+                    Text("Checking caches…").font(.caption).foregroundStyle(.secondary)
+                } else if state.worktreeScanning {
+                    ProgressView().controlSize(.mini)
+                    Text("Checking worktrees…").font(.caption).foregroundStyle(.secondary)
                 } else {
                     Button("Check now") { state.scanDisk(worktrees: true) }
                         .buttonStyle(.borderless).font(.caption)
@@ -20,16 +23,17 @@ struct DiskAutoSection: View {
                 }
             }
             DiskStatusLine()
+            DiskRecoveryView()
             CachesCard()
             WorktreesCard()
-            Text("Never touched: anything outside these exact folders, anything in use or used in the last day, and worktrees with work that isn't committed, pushed and merged. Every removal is checked again right before and logged.")
+            Text("Slop Cleaner rechecks activity and file safety before removal. Worktree cleanup also verifies that the commit is published.")
                 .font(.caption2).foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
 
-/// "Checked 3:42 PM · next check in 24 min · 12 GB cleared this week"
+/// Scan timing and the size of files removed this week.
 struct DiskStatusLine: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var prefs: Preferences
@@ -50,8 +54,63 @@ struct DiskStatusLine: View {
             parts.append(next <= 60 ? "next check in a minute" : "next in \(Format.duration(next))")
         }
         let week = prefs.diskCleanedThisWeek()
-        if week >= 1_048_576 { parts.append("\(Format.bytes(week)) cleared this week") }
+        if week >= 1_048_576 { parts.append("\(DiskSpace.formatted(week)) of files removed this week") }
         return parts.joined(separator: " · ")
+    }
+}
+
+struct DiskRecoveryView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var prefs: Preferences
+
+    var body: some View {
+        let recovery = prefs.lastDiskRecovery
+        let timeMachine = state.timeMachine
+        let purge = state.lastTimeMachinePurge
+        if recovery != nil || timeMachine.snapshotDates != nil || purge != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                if let recovery {
+                    let when = recovery.finishedAt.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+                    let title = recovery.filesRemoved == nil ? "Last manual snapshot cleanup" : "Last disk cleanup"
+                    Text("\(title) · \(when)").font(.caption.weight(.semibold))
+                    if let removed = recovery.filesRemoved {
+                        Text("Removed \(DiskSpace.formatted(removed)) of files.")
+                    }
+                    Text("\(recovery.result) during cleanup.")
+                        .help("Measured on the Data volume immediately before and after. Other apps can change the reading.")
+                    let now = Date()
+                    let latest = state.diskSpace.free
+                    if state.diskSpace.total > 0, now.timeIntervalSince(recovery.finishedAt) < 30 * 60,
+                       abs(Int64(latest) - Int64(recovery.freeAfter)) >= 250_000_000 {
+                        Text("\(DiskRecovery.change(from: recovery.freeBefore, to: latest)) since cleanup started.")
+                    }
+                }
+                Text(timeMachine.description)
+                    .fontWeight(.medium)
+                if let dates = timeMachine.snapshotDates, !dates.isEmpty {
+                    if let recovery, recovery.filesRemoved != nil, timeMachine.predates(recovery.startedAt) {
+                        Text("Snapshots taken before the cleanup may still hold deleted files.")
+                    } else {
+                        Text("Local snapshots can retain deleted files.")
+                    }
+                    if timeMachine.reclaimable >= 1_000_000_000 {
+                        Text("macOS estimates \(DiskSpace.formatted(timeMachine.reclaimable)) reclaimable across this volume.")
+                    }
+                }
+                if let purge {
+                    let when = purge.at.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+                    Text("Last automatic Time Machine purge · \(when)").fontWeight(.medium)
+                    Text("Free space went from \(DiskSpace.formatted(purge.freeBefore)) to \(DiskSpace.formatted(purge.freeAfter)) during that purge.")
+                        .help("macOS reported these free-space readings. A purge can remove multiple snapshots.")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.quaternary.opacity(0.45)))
+        }
     }
 }
 
@@ -86,7 +145,7 @@ struct DiskCard<Content: View>: View {
     }
 }
 
-/// The five rebuildable kinds: one switch for all, a checkbox each, and what each holds right now.
+/// One switch for all cache kinds, a checkbox each, and what each holds right now.
 struct CachesCard: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var prefs: Preferences
@@ -96,7 +155,7 @@ struct CachesCard: View {
         let anyOn = Binding(get: { kinds.contains(where: prefs.isDiskAuto) },
                             set: { on in kinds.forEach { prefs.setDiskAuto($0, on) } })
         DiskCard(symbol: "sparkles", title: "Clear caches and build leftovers",
-                 detail: "Test recordings, build caches, temp files and update downloads that rebuild themselves when needed. Cleared at each check without asking.",
+                 detail: "Below \(DiskSpace.formatted(AutoClean.buildCleanupBelow)) free, Slop Cleaner removes up to \(DiskSpace.formatted(AutoClean.buildBytesPerRun)) of verified build files per check.",
                  isOn: anyOn) {
             ForEach(kinds) { k in
                 HStack(spacing: 6) {
@@ -109,8 +168,25 @@ struct CachesCard: View {
                     let b = state.disk.bytes(k)
                     Text(b > 0 ? Format.bytes(b) : "–").font(.caption).monospacedDigit()
                         .foregroundStyle(b > 0 ? .primary : .tertiary)
-                        .help(b > 0 ? "Ready to clear now" : "Nothing to clear right now")
+                        .help(b > 0 ? "Found on the last check" : "Nothing to clear right now")
                 }
+            }
+            if prefs.isDiskAuto(.gradleCache) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Gradle also expires generated caches after \(GradleCacheMaintenance.createdResourceIdleDays) idle days. This runs at most every six hours and waits for active builds to finish.")
+                    if state.running.contains(GradleCacheMaintenance.jobID) {
+                        Text("Checking Gradle caches…")
+                    } else if let note = state.gradleMaintenanceNote {
+                        Text(note)
+                    }
+                    if let last = prefs.lastGradleMaintenance {
+                        let when = last.at.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+                        Text("Last Gradle maintenance · \(when)")
+                        if let recovery = last.recovery { Text(recovery.result + ".") }
+                    }
+                }
+                .font(.caption2).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -121,6 +197,9 @@ struct WorktreesCard: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var prefs: Preferences
     @State private var showKept = false
+    @State private var showAll = false
+    @State private var confirmRemoval = false
+    @State private var reviewed: [Leftover] = []
 
     var body: some View {
         let on = Binding(get: { prefs.isDiskAuto(.finishedWorktrees) }, set: { prefs.setDiskAuto(.finishedWorktrees, $0) })
@@ -130,10 +209,10 @@ struct WorktreesCard: View {
         let recent = prefs.removedWorktrees.filter { $0.at > Date().addingTimeInterval(-7 * 86400) }
 
         DiskCard(symbol: "arrow.triangle.branch", title: "Remove finished git worktrees",
-                 detail: "Only when the work is committed, pushed and merged, and everything else in it rebuilds itself. A 30-minute heads-up first, at most \(AutoClean.maxWorktreesPerRun) per check, and you can bring any back.",
+                 detail: "Automatic cleanup runs below \(DiskSpace.formatted(AutoClean.buildCleanupBelow)) free, with a 30-minute heads-up and up to \(AutoClean.maxWorktreesPerRun) removals per check. You can bring back the Git checkout.",
                  isOn: on) {
             if state.disk.worktreesCheckedAt == nil {
-                Text(state.diskScanning ? "Checking worktrees…" : "Worktrees haven't been checked yet.")
+                Text(state.worktreeScanning ? "Checking worktrees…" : "Worktrees haven't been checked yet.")
                     .font(.caption).foregroundStyle(.secondary)
             } else if ready.isEmpty {
                 Text("Nothing finished right now.").font(.caption).foregroundStyle(.secondary)
@@ -147,7 +226,7 @@ struct WorktreesCard: View {
                             .font(.caption).foregroundStyle(.orange)
                     }
                 }
-                ForEach(ready.prefix(6)) { l in
+                ForEach(showAll ? ready : Array(ready.prefix(6))) { l in
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         VStack(alignment: .leading, spacing: 0) {
                             Text((l.path as NSString).lastPathComponent).font(.caption)
@@ -163,7 +242,16 @@ struct WorktreesCard: View {
                     }
                 }
                 if ready.count > 6 {
-                    Text("and \(ready.count - 6) more").font(.caption2).foregroundStyle(.tertiary)
+                    Button(showAll ? "Show fewer worktrees" : "Show all \(ready.count) worktrees") { showAll.toggle() }
+                        .buttonStyle(.borderless).font(.caption)
+                }
+                if ready.count <= 6 || showAll {
+                    Button("Remove \(ready.count) reviewed worktree\(ready.count == 1 ? "" : "s")") {
+                        reviewed = ready
+                        confirmRemoval = true
+                    }
+                    .buttonStyle(.borderless).font(.caption)
+                    .disabled(state.worktreeScanning || state.running.contains("disk-finished-worktrees"))
                 }
                 if on.wrappedValue && ready.count > 1 {
                     Button("Keep all \(ready.count)") { ready.forEach { state.keepWorktree($0.path, announce: false) } }
@@ -207,6 +295,12 @@ struct WorktreesCard: View {
                     }
                 }
             }
+        }
+        .alert("Remove \(reviewed.count) finished worktrees?", isPresented: $confirmRemoval) {
+            Button("Remove worktrees", role: .destructive) { state.cleanFinishedWorktrees(reviewed) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Slop Cleaner checks each reviewed worktree again before removing it. You can bring back the Git checkout. Generated files are rebuilt as needed.")
         }
     }
 

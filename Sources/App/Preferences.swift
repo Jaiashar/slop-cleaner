@@ -13,12 +13,13 @@ final class Preferences: ObservableObject {
     /// Suggestion id → what it was about, for the settings list.
     @Published var ignored: [String: String] { didSet { d.set(ignored, forKey: "ignored") } }
     @Published var snoozes: [String: Date] { didSet { d.set(snoozes, forKey: "snoozes") } }
+    @Published var lowerSearchPriority: Bool { didSet { d.set(lowerSearchPriority, forKey: "lowerSearchPriority") } }
     /// Automate: category → hours unused before closing. Missing = off.
     @Published var autoHours: [String: Double] { didSet { d.set(autoHours, forKey: "autoHours") } }
     /// Things you said to keep running: thing id → until.
     @Published var autoKeep: [String: Date] { didSet { d.set(autoKeep, forKey: "autoKeep") } }
     /// Leftover file kinds cleared automatically on each disk check (LeftoverKind raw values).
-    /// Until you change it: the rebuildable kinds are on, worktrees off (see `defaultDiskAuto`).
+    /// Until you change it, only build caches are on.
     @Published var diskAuto: Set<String> { didSet { d.set(Array(diskAuto).sorted(), forKey: "diskAuto") } }
     /// Repositories seen with worktrees, so they're still checked when nothing is running in them.
     @Published var worktreeRepos: [String] { didSet { d.set(worktreeRepos, forKey: "worktreeRepos") } }
@@ -30,7 +31,7 @@ final class Preferences: ObservableObject {
     }
 
     static func defaultDiskAuto(saved: [String]?) -> Set<String> {
-        Set(saved ?? LeftoverKind.rebuildableKinds.map(\.rawValue))
+        Set(saved ?? LeftoverKind.buildCaches.map(\.rawValue))
     }
 
     init() {
@@ -42,6 +43,7 @@ final class Preferences: ObservableObject {
         ignored = d.dictionary(forKey: "ignored") as? [String: String] ?? [:]
         let saved = d.dictionary(forKey: "snoozes") as? [String: Date] ?? [:]
         snoozes = saved.filter { $0.value > Date() }
+        lowerSearchPriority = d.bool(forKey: "lowerSearchPriority")
         var hours = d.dictionary(forKey: "autoHours") as? [String: Double] ?? [:]
         // One time: 2 hours was the old built-in default, not a choice. Move those rules to Smart.
         if !d.bool(forKey: "migratedToSmart") {
@@ -73,7 +75,24 @@ final class Preferences: ObservableObject {
 
     func forgetRemoved(_ r: RemovedWorktree) { removedWorktrees.removeAll { $0 == r } }
 
-    // MARK: Disk space cleared, per day (kept apart from memory: they're different kinds of bytes).
+    // MARK: Disk cleanup history
+    @Published private(set) var lastDiskRecovery: DiskRecovery? = UserDefaults.standard.data(forKey: "lastDiskRecovery")
+        .flatMap { try? JSONDecoder().decode(DiskRecovery.self, from: $0) }
+
+    func recordDiskRecovery(_ recovery: DiskRecovery) {
+        lastDiskRecovery = recovery
+        d.set(try? JSONEncoder().encode(recovery), forKey: "lastDiskRecovery")
+    }
+
+    @Published private(set) var lastGradleMaintenance = UserDefaults.standard.data(forKey: "lastGradleMaintenance")
+        .flatMap { try? JSONDecoder().decode(GradleCacheMaintenance.Run.self, from: $0) }
+
+    func recordGradleMaintenance(_ run: GradleCacheMaintenance.Run) {
+        lastGradleMaintenance = run
+        d.set(try? JSONEncoder().encode(run), forKey: "lastGradleMaintenance")
+    }
+
+    /// Size of files removed per day, including blocks retained by snapshots or clones.
     @Published private(set) var diskCleaned: [String: Double] = UserDefaults.standard.dictionary(forKey: "diskCleaned") as? [String: Double] ?? [:]
 
     func recordDiskCleaned(bytes: UInt64, now: Date = Date()) {

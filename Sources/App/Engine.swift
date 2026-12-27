@@ -11,11 +11,13 @@ final class Engine: @unchecked Sendable {
         let systemSeries: [Double]
         let peak: (cpu: Double, at: Date)?
         let thingSeries: [String: [Double]]
+        let backgroundSearches: Int
         let at: Date
     }
 
     let queue = DispatchQueue(label: "watcher.engine", qos: .utility)
     private let processes = ProcessSampler()
+    let searchPriority = SearchPriority()
     private let system = SystemSampler()
     private let history = History()
     private let sims = SimulatorNames()
@@ -41,10 +43,15 @@ final class Engine: @unchecked Sendable {
     private let origins = OriginCache()
 
     func tick(thresholds: Thresholds, frontmostPID: Int32?, freshConnections: Bool = false, detail: Bool = false,
-              query: String = "", focusID: String? = nil, now: Date = Date()) -> Tick {
+              query: String = "", focusID: String? = nil, lowerSearchPriority: Bool? = nil, now: Date = Date()) -> Tick {
         tickCount += 1
         let procs = processes.sample(now: now)
         let stats = system.sample(processCount: procs.count)
+
+        // Only scheduled refreshes may change priority. Audits and action rechecks are read-only.
+        if let enabled = lowerSearchPriority {
+            searchPriority.update(enabled: enabled, cpu: stats.cpuFraction, procs: procs, now: now)
+        }
 
         let booted = Set(procs.filter { $0.name == "launchd_sim" }
             .compactMap { Classifier.firstUUID(in: $0.args.joined(separator: " ")) })
@@ -73,7 +80,7 @@ final class Engine: @unchecked Sendable {
         src.enrich = { [usage, history] t, i in
             guard AutoCategory.of(t) != nil else { return }
             usage.observe(t, inUseNow: i.usage.inUseNow, now: now)
-            i.smart = usage.pick(for: t, recentCPU: history.average(t.id, window: 10 * 60, now: now) ?? t.cpu, now: now)
+            i.smart = usage.pick(for: t, history: history, now: now)
         }
         // Always: everything Automate could close (so it keeps learning). Everything else only when needed.
         for t in c.things where AutoCategory.of(t) != nil { _ = src[t] }
@@ -99,7 +106,7 @@ final class Engine: @unchecked Sendable {
         for t in sorted.prefix(40) { series[t.id] = Array(history.cpuSeries(t.id).suffix(120)) }
         return Tick(stats: stats, things: sorted, insights: insights, suggestions: suggestions,
                     systemSeries: history.system.suffix(120).map(\.cpu), peak: history.peakToday,
-                    thingSeries: series, at: now)
+                    thingSeries: series, backgroundSearches: searchPriority.lowered.count, at: now)
     }
 
     func saveHistory(now: Date = Date()) {

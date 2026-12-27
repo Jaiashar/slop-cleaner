@@ -4,7 +4,7 @@ import Foundation
 /// Each kind is narrow on purpose: one exact place, one exact shape, and a minimum time unused.
 /// Anything that doesn't match all three is left alone.
 enum LeftoverKind: String, CaseIterable, Identifiable {
-    case testAttachments, simulatorTemp, gradleCache, derivedData, updaterDownloads, finishedWorktrees
+    case testAttachments, simulatorTemp, gradleCache, androidBuild, derivedData, temporaryBuild, updaterDownloads, finishedWorktrees
 
     var id: String { rawValue }
 
@@ -13,7 +13,9 @@ enum LeftoverKind: String, CaseIterable, Identifiable {
         case .testAttachments: return "Test recordings inside simulators"
         case .simulatorTemp: return "Simulator clipboard temp files"
         case .gradleCache: return "Unused Gradle build cache"
+        case .androidBuild: return "Old Android build intermediates"
         case .derivedData: return "Old Xcode build data"
+        case .temporaryBuild: return "Temporary simulator build output"
         case .updaterDownloads: return "Leftover app-update downloads"
         case .finishedWorktrees: return "Finished git worktrees"
         }
@@ -27,9 +29,13 @@ enum LeftoverKind: String, CaseIterable, Identifiable {
         case .simulatorTemp:
             return "Temp files a simulator's clipboard sync leaves behind, after an hour."
         case .gradleCache:
-            return "Build cache entries no build has used for a day. A build that needs one makes it again."
+            return "Build cache entries unused for a day. Gradle makes them again when needed."
+        case .androidBuild:
+            return "Ignored compiler output in idle Android worktrees after three days. APKs, app bundles and release artifacts are kept."
         case .derivedData:
-            return "Xcode build folders for projects not opened or built in 3 days. Xcode rebuilds them when you do."
+            return "Compiler intermediates and caches for Xcode projects unused for three days. Build products and archives are kept."
+        case .temporaryBuild:
+            return "Idle Xcode compiler caches, static libraries and verified debug simulator builds in Claude scratch folders after two days."
         case .updaterDownloads:
             return "Update files apps downloaded into Caches (folders ending in .ShipIt), untouched for 2 days."
         case .finishedWorktrees:
@@ -42,7 +48,9 @@ enum LeftoverKind: String, CaseIterable, Identifiable {
         case .testAttachments: return "film.stack"
         case .simulatorTemp: return "doc.on.clipboard"
         case .gradleCache: return "shippingbox"
+        case .androidBuild: return "hammer"
         case .derivedData: return "hammer"
+        case .temporaryBuild: return "hammer"
         case .updaterDownloads: return "arrow.down.circle"
         case .finishedWorktrees: return "arrow.triangle.branch"
         }
@@ -53,8 +61,9 @@ enum LeftoverKind: String, CaseIterable, Identifiable {
         switch self {
         case .testAttachments: return 6 * 3600
         case .simulatorTemp: return 3600
-        case .gradleCache: return 24 * 3600
-        case .derivedData: return 3 * 86400
+        case .gradleCache: return 86400
+        case .androidBuild, .derivedData: return 3 * 86400
+        case .temporaryBuild: return 2 * 86400
         case .updaterDownloads: return 2 * 86400
         case .finishedWorktrees: return 24 * 3600
         }
@@ -63,9 +72,9 @@ enum LeftoverKind: String, CaseIterable, Identifiable {
     /// Worktrees take a full git check each; everything else is a quick look at a few folders.
     var isHeavy: Bool { self == .finishedWorktrees }
 
-    /// The kinds that rebuild themselves (caches, build output, temp files). Cleared at each check without asking,
-    /// and on by default. Worktrees are work folders: off until you turn them on, and they get a heads-up.
-    static let rebuildableKinds: [LeftoverKind] = [.testAttachments, .simulatorTemp, .gradleCache, .derivedData, .updaterDownloads]
+    var isBuildCache: Bool { Self.buildCaches.contains(self) }
+    static let buildCaches: [LeftoverKind] = [.gradleCache, .androidBuild, .derivedData, .temporaryBuild]
+    static let rebuildableKinds: [LeftoverKind] = buildCaches + [.testAttachments, .simulatorTemp, .updaterDownloads]
 }
 
 /// One file or folder that can go.
@@ -75,7 +84,7 @@ struct Leftover: Hashable, Identifiable {
     let bytes: UInt64
     let lastUsed: Date
     var note: String = ""
-    // Worktrees only: where it came from, so it can be removed through git and re-created.
+    // Git worktrees and Android intermediates carry their registered repository.
     var repo: String? = nil
     var branch: String? = nil
     var head: String? = nil
@@ -91,6 +100,7 @@ struct KeptWorktree: Hashable {
 /// Where each kind lives. Injectable so tests can build a fake home folder.
 struct DiskPaths {
     var home: String = NSHomeDirectory()
+    var claudeScratch: String = "/private/tmp/claude-\(getuid())/s"
 
     var simDevices: String { home + "/Library/Developer/CoreSimulator/Devices" }
     var gradleBuildCache: String { home + "/.gradle/caches/build-cache-1" }
@@ -100,7 +110,8 @@ struct DiskPaths {
 }
 
 struct DiskSpace: Equatable {
-    /// What Finder calls "available" without purgeable space, like `df`.
+    private static let dataVolume = "/System/Volumes/Data"
+    /// Blocks currently available on the startup disk, as reported by `df`.
     var free: UInt64 = 0
     var total: UInt64 = 0
     /// Space macOS can free by itself (Time Machine snapshots, purgeable caches). Only read during scans.
@@ -110,6 +121,7 @@ struct DiskSpace: Equatable {
 
     /// 0 fine, 1 getting low, 2 almost full.
     var level: Int {
+        guard total > 0 else { return 0 }
         let gb = Double(free) / 1_073_741_824
         if gb < 20 || freeFraction < 0.03 { return 2 }
         if gb < 50 || freeFraction < 0.08 { return 1 }
@@ -117,7 +129,7 @@ struct DiskSpace: Equatable {
     }
 
     /// Cheap (statfs): fine to call every tick.
-    static func quick(_ path: String = "/System/Volumes/Data") -> DiskSpace {
+    static func quick(_ path: String = dataVolume) -> DiskSpace {
         var s = statfs()
         let target = FileManager.default.fileExists(atPath: path) ? path : "/"
         guard statfs(target, &s) == 0 else { return DiskSpace() }
@@ -128,13 +140,17 @@ struct DiskSpace: Equatable {
     /// Also asks macOS how much it could purge. Slower (it consults the purge service), so only during scans.
     static func full() -> DiskSpace {
         var d = quick()
-        let url = URL(fileURLWithPath: "/")
+        let url = URL(fileURLWithPath: FileManager.default.fileExists(atPath: dataVolume) ? dataVolume : "/")
         if let v = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
            let important = v.volumeAvailableCapacityForImportantUsage, important > 0 {
             let imp = UInt64(important)
             d.purgeable = imp > d.free ? imp - d.free : 0
         }
         return d
+    }
+
+    static func formatted(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .decimal)
     }
 }
 
@@ -144,9 +160,6 @@ struct DiskReport {
     var items: [Leftover] = []
     var kept: [KeptWorktree] = []
     var worktreesCheckedAt: Date? = nil
-    /// Time Machine snapshots kept on this Mac, and whether its backup drive is out of reach.
-    var snapshots = 0
-    var backupDriveMissing = false
     var scannedAt = Date.distantPast
 
     func items(_ k: LeftoverKind) -> [Leftover] { items.filter { $0.kind == k } }

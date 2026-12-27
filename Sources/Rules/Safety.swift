@@ -70,7 +70,11 @@ enum Insights {
             if c.driven.contains(key) || c.driven.contains(key.hasPrefix("emulator-") ? "*android" : "*ios") {
                 return Usage(text: "Being driven right now", idleFor: 0, inUseNow: true, exact: true)
             }
-            if let s = h.sinceDriven(key, now: c.now) {
+            let driven = h.sinceDriven(key, now: c.now)
+            if let client = since(h.lastClient[t.id]), client < (driven ?? .infinity) {
+                return Usage(text: "Last connection \(Format.ago(client))", idleFor: client, inUseNow: false, exact: true)
+            }
+            if let s = driven {
                 return Usage(text: "Last driven \(Format.ago(s))", idleFor: s, inUseNow: false, exact: true)
             }
             return Usage(text: "Not driven since Slop Cleaner started \(Format.ago(watched))",

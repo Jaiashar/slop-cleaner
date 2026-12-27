@@ -79,6 +79,21 @@ final class UsageMemory {
 
     struct Pick: Hashable { let seconds: TimeInterval; let reason: String; let learned: Bool }
 
+    /// Repeated QA restarts can multiply the normal two-hour cap by four. A
+    /// headless emulator that keeps burning four cores gets the normal device
+    /// idle window instead. Explicit times and Keep are enforced by Automate.
+    func pick(for t: Thing, history: History, now: Date) -> Pick {
+        if case .androidEmulator(let serial, _) = t.kind,
+           t.root.args.contains("-no-window"),
+           let port = Classifier.value(after: "-port", in: t.root.args), serial == "emulator-\(port)",
+           now.timeIntervalSince(t.root.startTime) >= 10 * 60,
+           history.sustainedCPU(t.id, atLeast: 400, for: 5 * 60, now: now),
+           history.sustainedCPU(t.id, atLeast: 400, for: 60, now: now) {
+            return Pick(seconds: 10 * 60, reason: "This headless emulator has kept at least 4 cores busy for most of the last 5 minutes", learned: false)
+        }
+        return pick(for: t, recentCPU: history.average(t.id, window: 10 * 60, now: now) ?? t.cpu, now: now)
+    }
+
     /// - Enough history (3+ breaks): a little longer than 9 in 10 of your breaks with it.
     /// - Not yet: by cost. Something burning cores gets 1 h, a light one 6 h.
     /// - Either way, what it costs while it waits caps the wait: 2 h for something burning a core or more,

@@ -4,11 +4,13 @@ import Foundation
 enum Shell {
     struct Result { let status: Int32; let output: String }
 
-    static func run(_ executable: String, _ args: [String], timeout: TimeInterval = 20, cwd: String? = nil) -> Result? {
+    static func run(_ executable: String, _ args: [String], timeout: TimeInterval = 20, cwd: String? = nil,
+                    environment: [String: String]? = nil) -> Result? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = args
         if let cwd { p.currentDirectoryURL = URL(fileURLWithPath: cwd) }
+        if let environment { p.environment = environment }
         // Same priority as the caller: background checks (git over every worktree) stay out of your way.
         p.qualityOfService = Thread.current.qualityOfService
         let pipe = Pipe()
@@ -27,9 +29,14 @@ enum Shell {
         }
         let deadline = Date().addingTimeInterval(timeout)
         while p.isRunning && Date() < deadline { usleep(20_000) }
-        if p.isRunning { p.terminate() }
+        // A timed-out command or an incomplete pipe cannot certify that a
+        // checkout is clean. Never read the buffer while the reader owns it.
+        if p.isRunning {
+            p.terminate()
+            return nil
+        }
         p.waitUntilExit()
-        _ = done.wait(timeout: .now() + 2)
+        guard done.wait(timeout: .now() + 2) == .success else { return nil }
         return Result(status: p.terminationStatus, output: String(decoding: data, as: UTF8.self))
     }
 

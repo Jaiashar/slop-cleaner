@@ -18,15 +18,20 @@ struct QALocks {
     /// The first live lock under any of the given device names (serial, AVD, UDID or simulator name).
     func lock(for keys: [String], now: Date = Date()) -> QALock? {
         let fm = FileManager.default
-        for key in keys where !key.isEmpty {
+        var stale: QALock?
+        for key in keys where !key.isEmpty && !key.contains("/") && key != "." && key != ".." {
             let dir = root + "/" + key
-            guard let owner = try? String(contentsOfFile: dir + "/owner", encoding: .utf8) else { continue }
-            let mtime = (try? fm.attributesOfItem(atPath: dir)[.modificationDate] as? Date) ?? now
+            guard let attributes = try? fm.attributesOfItem(atPath: dir), attributes[.type] as? FileAttributeType == .typeDirectory else { continue }
+            // The reservation begins at mkdir, before the holder writes its name.
+            let owner = (try? String(contentsOfFile: dir + "/owner", encoding: .utf8)) ?? "another session"
+            let mtime = attributes[.modificationDate] as? Date ?? now
             let holder = owner.components(separatedBy: " | since").first?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? owner
-            return QALock(holder: holder, since: mtime, stale: now.timeIntervalSince(mtime) > staleAfter)
+            let lock = QALock(holder: holder, since: mtime, stale: now.timeIntervalSince(mtime) > staleAfter)
+            if !lock.stale { return lock }
+            stale = lock
         }
-        return nil
+        return stale
     }
 }
 

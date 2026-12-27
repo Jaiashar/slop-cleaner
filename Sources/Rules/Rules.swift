@@ -175,7 +175,7 @@ enum Rules {
                                idPart: String, afterNote: String) -> Suggestion? {
         let window = c.thresholds.deviceWindow
         if i.usage.inUseNow { return nil }
-        if let since = c.history.sinceDriven(key, now: c.now), since < window { return nil }
+        if i.usage.exact && i.usage.idleFor < window { return nil }
         // Anything other than a reservation (shown as a note) means leave it alone.
         let lockReason = i.safety.reasons.first { $0.hasPrefix("Reserved by") }
         if i.safety.verdict != .safe && lockReason == nil { return nil }

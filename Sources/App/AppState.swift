@@ -13,20 +13,31 @@ final class AppState: ObservableObject {
     @Published private(set) var peak: (cpu: Double, at: Date)? = nil
     @Published private(set) var lastUpdate = Date.distantPast
     @Published private(set) var running: Set<String> = []
+    @Published private(set) var backgroundSearches = 0
     /// Automate: thing id → when it will be closed.
     @Published private(set) var pendingAuto: [String: Date] = [:]
     @Published private(set) var autoLog: [(at: Date, text: String)] = []
     @Published var toast: String? = nil
     // Disk: what the last check found, free space (read every beat), and whether a check is running.
     @Published private(set) var disk = DiskReport()
-    @Published private(set) var diskSpace = DiskSpace.quick()
+    @Published private(set) var diskReading = (space: DiskSpace.quick(), at: Date())
+    var diskSpace: DiskSpace { diskReading.space }
     @Published private(set) var diskScanning = false
+    @Published private(set) var worktreeScanning = false
+    @Published private(set) var gradleMaintenanceNote: String?
     /// Worktrees announced for removal: path → when. Kept in memory only, so a restart announces them again.
     @Published private(set) var worktreeDue: [String: Date] = [:]
-    @Published private(set) var lastDiskClean: (at: Date, bytes: UInt64)? = nil
+    @Published private(set) var timeMachine = TimeMachineDiskStatus()
+    @Published private(set) var lastTimeMachinePurge: TimeMachinePurge?
     private var wtBatches: [String: [String]] = [:]
     private let diskQueue = DispatchQueue(label: "slopcleaner.disk", qos: .utility)
+    private let worktreeQueue = DispatchQueue(label: "slopcleaner.worktrees", qos: .background)
+    private let timeMachineQueue = DispatchQueue(label: "slopcleaner.time-machine", qos: .utility)
+    private var timeMachineChecking = false
+    private var timeMachineCheckedAt: Date?
+    private var nextTimeMachineCheck = Date.distantPast
     private var nextDiskScan = Date().addingTimeInterval(20)
+    private var nextGradleMaintenanceCheck = Date.distantPast
     private var nextWorktreeScan = Date().addingTimeInterval(120)
     // Popover UI state (kept here so the debug snapshot can set it).
     @Published var tab: PopoverTab = .now
@@ -38,7 +49,14 @@ final class AppState: ObservableObject {
     var onOpenRequest: (() -> Void)?
 
     /// Full lists are only published while the popover is open, so a closed Watcher stays near 0% CPU.
-    var popoverVisible = false { didSet { if popoverVisible { publishDetail() } } }
+    var popoverVisible = false {
+        didSet {
+            if popoverVisible {
+                refreshDiskSpace()
+                publishDetail()
+            }
+        }
+    }
 
     private let engine = Engine()
     private var timer: Timer?
@@ -62,7 +80,7 @@ final class AppState: ObservableObject {
         $uiQuery.dropFirst().debounce(for: .milliseconds(250), scheduler: RunLoop.main)
             .sink { [weak self] _ in self?.refresh() }.store(in: &bag)
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) {
-            [engine] _ in engine.queue.sync { engine.saveHistory() }
+            [engine] _ in engine.queue.sync { engine.searchPriority.restore(); engine.saveHistory() }
         }
         refresh()
         let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
@@ -84,8 +102,10 @@ final class AppState: ObservableObject {
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let detail = popoverVisible
         let query = uiQuery
+        let lowerSearchPriority = prefs.lowerSearchPriority && !demo
         engine.queue.async { [engine] in
-            let tick = engine.tick(thresholds: thresholds, frontmostPID: front, detail: detail, query: query)
+            let tick = engine.tick(thresholds: thresholds, frontmostPID: front, detail: detail, query: query,
+                                   lowerSearchPriority: lowerSearchPriority)
             DispatchQueue.main.async { self.apply(tick) }
         }
     }
@@ -95,6 +115,7 @@ final class AppState: ObservableObject {
         if demo { return }
         latest = tick
         stats = tick.stats
+        backgroundSearches = tick.backgroundSearches
         systemSeries = tick.systemSeries
         peak = tick.peak
         lastUpdate = Date()
@@ -110,7 +131,8 @@ final class AppState: ObservableObject {
 
     private func updateSuggestions() {
         let kept = Set(disk.items(.finishedWorktrees).map(\.path).filter { prefs.isKeptWorktree($0) })
-        allSuggestions = tickSuggestions + Self.diskSuggestions(disk, space: diskSpace, auto: prefs.diskAuto, kept: kept)
+        allSuggestions = tickSuggestions + Self.diskSuggestions(disk, space: diskSpace, timeMachine: timeMachine,
+                                                                auto: prefs.diskAuto, kept: kept)
         let visible = allSuggestions.filter { !prefs.isHidden($0.id) }
         if visible != suggestions { suggestions = visible }
     }
@@ -192,6 +214,15 @@ final class AppState: ObservableObject {
                 guard let t = tick.things.first(where: { $0.id == thingID }), let i = tick.insights[thingID] else {
                     self.finish(key, quiet ? "" : "\(label) had already stopped.", ok: true, done: done)
                     return
+                }
+                if case .automatic(let limit) = gate {
+                    guard !self.prefs.isKept(t.id), let cat = AutoCategory.of(t),
+                          let setting = self.prefs.autoLimit(cat),
+                          let freshLimit = Automation.limit(setting: setting, insight: i),
+                          limit == 0 || i.usage.idleFor >= freshLimit else {
+                        self.finish(key, "", ok: false, done: done)
+                        return
+                    }
                 }
                 if let reason = self.refusal(i, gate: gate) {
                     self.finish(key, quiet ? "" : "Didn't touch \(t.title): \(reason)", ok: false, done: done)
@@ -528,58 +559,149 @@ extension AppState {
     static let diskEvery: TimeInterval = 30 * 60
     static let diskEveryWhenLow: TimeInterval = 10 * 60
     static let worktreesEvery: TimeInterval = 6 * 3600
+    static let worktreesEveryWhenLow: TimeInterval = 3600
+    static let worktreeScanCPULimit = 0.75
 
     /// Every beat: free space (a cheap statfs), and a check when one is due.
     fileprivate func diskTick(now: Date = Date()) {
-        if demo { return }
-        let space = DiskSpace.quick()
-        // Publish only real changes (a few MB either way isn't worth redrawing for).
-        if abs(Int64(space.free) - Int64(diskSpace.free)) > 256 * 1_048_576 || space.level != diskSpace.level {
-            diskSpace = space
-            updateSuggestions()
+        guard !demo else { return }
+        refreshDiskSpace(now: now)
+        // Avoid starting large filesystem walks or Gradle while the Mac is saturated.
+        guard stats.cpuFraction < 0.90 else { return }
+        refreshTimeMachine(now: now)
+        runGradleMaintenanceIfDue(now: now)
+        if now >= nextDiskScan { scanDisk(worktrees: false) }
+        if now >= nextWorktreeScan, stats.cpuFraction < Self.worktreeScanCPULimit { scanWorktrees() }
+    }
+
+    private func runGradleMaintenanceIfDue(now: Date) {
+        let key = GradleCacheMaintenance.jobID
+        guard !running.contains(key), now >= nextGradleMaintenanceCheck,
+              GradleCacheMaintenance.isDue(enabled: prefs.isDiskAuto(.gradleCache), space: diskSpace,
+                                           lastRun: prefs.lastGradleMaintenance?.at, now: now) else { return }
+        running.insert(key)
+        nextGradleMaintenanceCheck = now.addingTimeInterval(Self.diskEveryWhenLow)
+        diskQueue.async {
+            let result = GradleCacheMaintenance.run {
+                Preferences.defaultDiskAuto(saved: UserDefaults.standard.stringArray(forKey: "diskAuto"))
+                    .contains(LeftoverKind.gradleCache.rawValue)
+            }
+            DispatchQueue.main.async {
+                self.running.remove(key)
+                switch result {
+                case .completed(let run):
+                    self.prefs.recordGradleMaintenance(run)
+                    self.gradleMaintenanceNote = nil
+                    let measurement = run.recovery.map { $0.result + "." } ?? "Free space could not be measured."
+                    ActionRunner.log("DISK Gradle maintenance completed. " + measurement)
+                    if let recovery = run.recovery, recovery.freeAfter > recovery.freeBefore {
+                        self.autoLog = Array(([(run.at, "Gradle maintenance. " + measurement)] + self.autoLog).prefix(12))
+                        self.nextTimeMachineCheck = .distantPast
+                    }
+                case .deferred(let note):
+                    if self.gradleMaintenanceNote != note { ActionRunner.log("DISK " + note) }
+                    self.gradleMaintenanceNote = note
+                }
+                self.refreshDiskSpace()
+            }
         }
-        guard !diskScanning else { return }
-        if now >= nextWorktreeScan { scanDisk(worktrees: true) } else if now >= nextDiskScan { scanDisk(worktrees: false) }
+    }
+
+    private func refreshDiskSpace(now: Date = Date()) {
+        guard !demo else { return }
+        let previous = diskSpace
+        let space = DiskSpace.quick()
+        let crossedBuildThreshold = space.total > 0 && space.free < AutoClean.buildCleanupBelow
+            && (previous.total == 0 || previous.free >= AutoClean.buildCleanupBelow)
+        if crossedBuildThreshold, !diskScanning, now.timeIntervalSince(disk.scannedAt) >= Self.diskEveryWhenLow {
+            nextDiskScan = min(nextDiskScan, now)
+        }
+        if crossedBuildThreshold {
+            nextWorktreeScan = min(nextWorktreeScan, now)
+        }
+        diskReading = (space, now)
+        if space != previous { updateSuggestions() }
+    }
+
+    private func refreshTimeMachine(now: Date = Date()) {
+        guard !timeMachineChecking, now >= nextTimeMachineCheck else { return }
+        timeMachineChecking = true
+        nextTimeMachineCheck = now.addingTimeInterval(90)
+        let recentOnly = timeMachineCheckedAt.map { now.timeIntervalSince($0) < 9 * 60 } ?? false
+        timeMachineQueue.async {
+            let status = TimeMachineDiskStatus.read()
+            let purge = TimeMachinePurge.read(recentOnly: recentOnly)
+            DispatchQueue.main.async {
+                self.timeMachineChecking = false
+                self.timeMachineCheckedAt = now
+                self.timeMachine = status
+                if let purge, self.lastTimeMachinePurge.map({ purge.at > $0.at }) ?? true {
+                    self.lastTimeMachinePurge = purge
+                }
+                self.updateSuggestions()
+            }
+        }
     }
 
     /// Looks for leftovers off the main thread; then clears the kinds you turned on in Automate.
     func scanDisk(worktrees: Bool) {
+        if worktrees {
+            refreshDiskSpace()
+            scanWorktrees()
+        }
         guard !diskScanning else { return }
         diskScanning = true
         let now = Date()
-        nextDiskScan = now.addingTimeInterval(diskSpace.level >= 1 ? Self.diskEveryWhenLow : Self.diskEvery)
-        if worktrees { nextWorktreeScan = now.addingTimeInterval(Self.worktreesEvery) }
-        let saved = prefs.worktreeRepos
-        let previous = disk
+        let low = diskSpace.total > 0 && (diskSpace.level >= 1 || diskSpace.free < AutoClean.buildCleanupBelow)
+        nextDiskScan = now.addingTimeInterval(low ? Self.diskEveryWhenLow : Self.diskEvery)
+        let repos = prefs.worktreeRepos
         diskQueue.async {
             var r = DiskReport()
-            r.space = DiskSpace.full()
-            r.items = DiskScanner(now: now).scan()
-            let tm = DiskScanner.timeMachine()
-            r.snapshots = tm.snapshots
-            r.backupDriveMissing = tm.driveMissing
-            var repos = saved
-            if worktrees {
+            r.space = DiskSpace.quick()
+            let checkTemporaryBuilds = worktrees || r.space.free < AutoClean.buildCleanupBelow
+            let kinds = LeftoverKind.allCases.filter { !$0.isHeavy && (checkTemporaryBuilds || $0 != .temporaryBuild) }
+            r.items = DiskScanner(now: now).scan(kinds: kinds)
+            if checkTemporaryBuilds {
                 let ctx = Worktrees.liveContext(now: now)
-                repos = Worktrees.discoverRepos(cwds: ctx.cwds, saved: saved)
-                let w = Worktrees.scan(repos: repos, ctx: ctx)
-                r.items += w.items
-                r.kept = w.kept
-                r.worktreesCheckedAt = now
-            } else {
-                // Worktrees keep their last full check until the next one (minus any that are gone).
-                r.items += previous.items(.finishedWorktrees).filter { FileManager.default.fileExists(atPath: $0.path) }
-                r.kept = previous.kept
-                r.worktreesCheckedAt = previous.worktreesCheckedAt
+                let discovered = Worktrees.discoverRepos(cwds: ctx.cwds, saved: repos)
+                r.items += DiskScanner(now: now).androidBuilds(repos: discovered, context: ctx)
             }
             r.scannedAt = Date()
             DispatchQueue.main.async {
                 self.diskScanning = false
-                if repos != saved { self.prefs.worktreeRepos = repos }
+                r.items += self.disk.items(.finishedWorktrees).filter { FileManager.default.fileExists(atPath: $0.path) }
+                r.kept = self.disk.kept
+                r.worktreesCheckedAt = self.disk.worktreesCheckedAt
                 self.disk = r
-                self.diskSpace = DiskSpace.quick()
+                self.refreshDiskSpace()
                 self.updateSuggestions()
                 self.runDiskAutomation(r, now: Date())
+            }
+        }
+    }
+
+    private func scanWorktrees() {
+        guard !worktreeScanning else { return }
+        worktreeScanning = true
+        let low = diskSpace.total > 0 && diskSpace.free < AutoClean.buildCleanupBelow
+        let interval = low ? Self.worktreesEveryWhenLow : Self.worktreesEvery
+        nextWorktreeScan = Date().addingTimeInterval(interval)
+        let saved = prefs.worktreeRepos
+        worktreeQueue.async {
+            let context = Worktrees.liveContext()
+            let repos = Worktrees.discoverRepos(cwds: context.cwds, saved: saved)
+            let result = Worktrees.scan(repos: repos, ctx: context)
+            DispatchQueue.main.async {
+                let now = Date()
+                self.worktreeScanning = false
+                if repos != saved { self.prefs.worktreeRepos = repos }
+                self.disk.items.removeAll { $0.kind == .finishedWorktrees }
+                self.disk.items += result.items.filter { FileManager.default.fileExists(atPath: $0.path) }
+                self.disk.kept = result.kept
+                self.disk.worktreesCheckedAt = now
+                self.refreshDiskSpace()
+                self.runWorktreeAutomation(now: now)
+                self.updateSuggestions()
             }
         }
     }
@@ -588,13 +710,23 @@ extension AppState {
     /// Worktrees (if on): announced first, removed at a later check once their heads-up has passed.
     private func runDiskAutomation(_ r: DiskReport, now: Date) {
         let caches = r.items.filter { $0.kind != .finishedWorktrees && prefs.isDiskAuto($0.kind) }
-        if !caches.isEmpty { clean(AutoClean.capped(caches), key: "disk-auto", automatic: true) }
+        let other = AutoClean.capped(caches.filter { !$0.kind.isBuildCache })
+        if !other.isEmpty { clean(other, key: "disk-auto", automatic: true) }
+        if diskSpace.total > 0, diskSpace.free < AutoClean.buildCleanupBelow {
+            let builds = caches.filter { $0.kind.isBuildCache }
+            if !builds.isEmpty { clean(builds, key: "disk-auto-builds", automatic: true) }
+        }
 
-        guard prefs.isDiskAuto(.finishedWorktrees) else {
+        runWorktreeAutomation(now: now)
+    }
+
+    private func runWorktreeAutomation(now: Date) {
+        guard prefs.isDiskAuto(.finishedWorktrees), diskSpace.total > 0, diskSpace.free < AutoClean.buildCleanupBelow else {
             if !worktreeDue.isEmpty { worktreeDue = [:] }
             return
         }
-        let plan = AutoClean.planWorktrees(found: r.items(.finishedWorktrees), due: worktreeDue,
+        guard !worktreeScanning, stats.cpuFraction < Self.worktreeScanCPULimit else { return }
+        let plan = AutoClean.planWorktrees(found: disk.items(.finishedWorktrees), due: worktreeDue,
                                            isKept: { self.prefs.isKeptWorktree($0, now: now) }, now: now)
         worktreeDue = plan.due
         if !plan.announced.isEmpty { postWorktreeHeadsUp(plan.announced) }
@@ -611,7 +743,7 @@ extension AppState {
         let bytes = items.reduce(UInt64(0)) { $0 + $1.bytes }
         notifier.postWorktreeHeadsUp(
             id: id, title: "Removing \(items.count) finished worktree\(items.count == 1 ? "" : "s") in 30 minutes",
-            body: "\(names). Their work is committed, pushed and merged. Frees \(Format.bytes(bytes)); you can bring any back.")
+            body: "\(names). Their commits are pushed. The checkouts contain \(Format.bytes(bytes)) of files and can be brought back.")
     }
 
     /// From a heads-up notification's "Keep them".
@@ -645,12 +777,26 @@ extension AppState {
         }
     }
 
-    /// When the next check runs (worktrees, or the quick one), for the status line.
-    var nextDiskCheck: Date { min(nextDiskScan, nextWorktreeScan) }
+    var nextDiskCheck: Date { nextDiskScan }
+
+    func cleanFinishedWorktrees(_ reviewed: [Leftover]) {
+        let items = disk.items(.finishedWorktrees).filter { item in
+            !prefs.isKeptWorktree(item.path) && reviewed.contains {
+                $0.path == item.path && $0.head == item.head && $0.branch == item.branch && $0.repo == item.repo
+            }
+        }
+        clean(items, key: "disk-finished-worktrees", automatic: false)
+    }
 
     func cleanDisk(kinds: [LeftoverKind], key: String) {
-        // Never a worktree you chose to keep.
-        clean(disk.items.filter { kinds.contains($0.kind) && !prefs.isKeptWorktree($0.path) }, key: key, automatic: false)
+        // A generic cleanup button (including a stale notification) never
+        // confirms a batch of checkouts. Review those separately in Automate.
+        if kinds == [.finishedWorktrees] {
+            tab = .automate
+            onOpenRequest?()
+            return
+        }
+        clean(disk.items.filter { $0.kind != .finishedWorktrees && kinds.contains($0.kind) }, key: key, automatic: false)
     }
 
     fileprivate func clean(_ items: [Leftover], key: String, automatic: Bool) {
@@ -660,8 +806,39 @@ extension AppState {
             return
         }
         running.insert(key)
-        diskQueue.async {
-            let out = DiskCleaner.remove(items)
+        let onlyWorktrees = items.allSatisfy { $0.kind == .finishedWorktrees }
+        let cleanupQueue = onlyWorktrees ? worktreeQueue : diskQueue
+        cleanupQueue.async {
+            let started = Date()
+            let before = DiskSpace.quick()
+            var selected = items
+            if automatic, onlyWorktrees, (before.total == 0 || before.free >= AutoClean.buildCleanupBelow) {
+                selected = []
+            }
+            if key == "disk-auto-builds" {
+                let paths = DiskPaths()
+                if before.total > 0, before.free < AutoClean.buildCleanupBelow,
+                   let activity = BuildCleanup.activity(paths: paths, now: started) {
+                    selected = AutoClean.buildPlan(items.filter { activity.permits($0, paths: paths) }, free: before.free)
+                } else {
+                    selected = []
+                }
+            }
+            let out = DiskCleaner.remove(selected, stillAllowed: { item in
+                // The batch can spend minutes waiting for Git or a build check.
+                // Read the latest choices before each removal, off the UI thread.
+                let defaults = UserDefaults.standard
+                if item.kind == .finishedWorktrees {
+                    let keep = defaults.dictionary(forKey: "worktreeKeep")?[item.path] as? Date
+                    if let keep, keep > Date() { return false }
+                }
+                return !automatic || Preferences.defaultDiskAuto(saved: defaults.stringArray(forKey: "diskAuto"))
+                    .contains(item.kind.rawValue)
+            })
+            let finished = Date()
+            let after = DiskSpace.quick()
+            let recovery = DiskRecovery(startedAt: started, finishedAt: finished, filesRemoved: out.bytes,
+                                        before: before, after: after)
             DispatchQueue.main.async {
                 self.running.remove(key)
                 // Removed ones are gone; refused ones changed since the check, so they wait for the next one.
@@ -669,27 +846,33 @@ extension AppState {
                 self.disk.items.removeAll { gone.contains($0.id) }
                 self.disk.kept += out.refused.filter { $0.item.kind == .finishedWorktrees }
                     .map { KeptWorktree(path: $0.item.path, reason: $0.why) }
-                self.diskSpace = DiskSpace.quick()
+                self.refreshDiskSpace()
                 if out.bytes > 0 { self.prefs.recordDiskCleaned(bytes: out.bytes) }
                 self.prefs.recordRemoved(out.removed)
                 for l in out.removed { self.worktreeDue[l.path] = nil }
-                if !out.removed.isEmpty { self.lastDiskClean = (Date(), out.bytes) }
+                let measurement = recovery.map { $0.result + "." } ?? "Physical free space could not be measured."
+                if !out.removed.isEmpty {
+                    if let recovery { self.prefs.recordDiskRecovery(recovery) }
+                    ActionRunner.log("DISK outcome: removed \(out.bytes) bytes of files. \(measurement)")
+                    self.nextTimeMachineCheck = .distantPast
+                }
                 let summary = Self.cleanSummary(out)
                 if automatic {
                     guard !out.removed.isEmpty else { return }
-                    self.autoLog.insert((Date(), "Cleared \(Format.bytes(out.bytes)) of leftover files"), at: 0)
+                    self.autoLog.insert((finished, "Removed \(DiskSpace.formatted(out.bytes)) of files. " + measurement), at: 0)
                     if self.autoLog.count > 12 { self.autoLog.removeLast() }
                     let quiet = self.prefs.quietHours?.contains(Date()) ?? false
                     if out.bytes >= 1_073_741_824, self.prefs.notificationsOn, !quiet {
                         self.notifier.postAuto(id: "autodone:disk-\(Int(Date().timeIntervalSince1970))",
-                                               title: "Cleared \(Format.bytes(out.bytes)) of leftover files", body: summary, headsUp: false)
+                                               title: "Removed \(DiskSpace.formatted(out.bytes)) of leftover files",
+                                               body: measurement + " " + summary, headsUp: false)
                     }
                 } else if out.removed.isEmpty {
                     self.flash("Nothing was removed: " + (out.refused.first.map { $0.why } ?? "it had already gone."))
                 } else {
                     let left = out.refused.count
-                    self.flash("Cleared \(Format.bytes(out.bytes)). " + summary
-                               + (left > 0 ? " Left \(left) alone: they changed since the check." : ""))
+                    self.flash("Removed \(DiskSpace.formatted(out.bytes)) of files. " + measurement
+                               + (left > 0 ? " Skipped \(left) item\(left == 1 ? "" : "s")." : ""))
                 }
                 self.updateSuggestions()
             }
@@ -700,11 +883,21 @@ extension AppState {
         guard !running.contains(key) else { return }
         running.insert(key)
         diskQueue.async {
+            let started = Date()
+            let before = DiskSpace.quick()
             let r = DiskCleaner.deleteLocalSnapshots()
+            let after = DiskSpace.quick()
+            let recovery = DiskRecovery(startedAt: started, finishedAt: Date(), filesRemoved: nil, before: before, after: after)
             DispatchQueue.main.async {
                 self.running.remove(key)
-                if r.ok { self.disk.snapshots = 0; self.disk.space.purgeable = 0 }
-                self.flash(r.message)
+                self.refreshDiskSpace()
+                if r.removed > 0, let recovery {
+                    self.prefs.recordDiskRecovery(recovery)
+                    self.flash(r.message + " " + recovery.result + ".")
+                } else {
+                    self.flash(r.message)
+                }
+                self.nextTimeMachineCheck = .distantPast
                 self.updateSuggestions()
             }
         }
@@ -725,22 +918,28 @@ extension AppState {
     /// holding space while the backup drive is away. Pure, so it can be tested.
     /// `auto`: kinds cleared automatically (left off the card while space is fine: they're handled at the next check).
     /// `kept`: worktrees you chose to keep (never on the card).
-    static func diskSuggestions(_ report: DiskReport, space: DiskSpace, auto: Set<String> = [], kept: Set<String> = []) -> [Suggestion] {
+    static func diskSuggestions(_ report: DiskReport, space: DiskSpace, timeMachine: TimeMachineDiskStatus = .init(),
+                                auto: Set<String> = [], kept: Set<String> = []) -> [Suggestion] {
         var r = report
         r.items = r.items.filter { !kept.contains($0.path) && (space.level >= 1 || !auto.contains($0.kind.rawValue)) }
         var out: [Suggestion] = []
         let total = r.totalBytes
         let gb = UInt64(1_073_741_824)
+        let freeEvidence = space.total > 0 ? ["\(DiskSpace.formatted(space.free)) physically free"] : []
         if total >= 5 * gb || (space.level >= 1 && total >= gb / 2) {
             let kinds = r.kindsWithItems
+            let worktreesOnly = kinds == [.finishedWorktrees]
+            let detail = kinds.contains(.finishedWorktrees)
+                ? "Review worktrees separately in Automate. File cleanup leaves all worktrees in place."
+                : "Slop Cleaner checks each item again before removal and measures free space afterward."
             var s = Suggestion(
                 id: "disk-leftovers", thingID: nil,
                 severity: space.level >= 2 ? .urgent : (space.level == 1 || total >= 20 * gb) ? .suggest : .info,
                 symbol: "internaldrive",
                 title: "\(Format.bytes(total)) of leftover files can go",
-                detail: "None of it is in use, and it all comes back by itself if it's ever needed. You have \(Format.bytes(space.free)) free.",
-                evidence: ["\(Format.bytes(space.free)) free", "\(r.items.count) item\(r.items.count == 1 ? "" : "s")"],
-                action: .cleanDisk(kinds: kinds.map(\.rawValue)), actionTitle: "Clean up \(Format.bytes(total))",
+                detail: detail,
+                evidence: freeEvidence + ["\(r.items.count) item\(r.items.count == 1 ? "" : "s")"],
+                action: .cleanDisk(kinds: kinds.map(\.rawValue)), actionTitle: worktreesOnly ? "Review worktrees" : "Clean up files",
                 notify: space.level >= 1, ignoreLabel: "Leftover files")
             s.items = kinds.map { k in
                 let n = r.items(k).count
@@ -751,17 +950,18 @@ extension AppState {
             out.append(Suggestion(
                 id: "disk-low", thingID: nil, severity: space.level >= 2 ? .urgent : .suggest, symbol: "internaldrive",
                 title: space.level >= 2 ? "Your disk is almost full" : "Disk space is getting low",
-                detail: "\(Format.bytes(space.free)) free, and nothing left that Slop Cleaner can safely clear. The biggest things are usually Downloads, old simulators and emulators, and app data; System Settings → General → Storage lists them.",
-                evidence: ["\(Format.bytes(space.free)) free of \(Format.bytes(space.total))"],
+                detail: "No eligible files were found on the last check. System Settings → General → Storage shows larger folders and apps.",
+                evidence: freeEvidence,
                 action: .none, actionTitle: "", notify: true, ignoreLabel: "Low disk warnings"))
         }
-        if r.snapshots > 0, r.backupDriveMissing, r.space.purgeable >= 10 * gb, space.level >= 1 || r.space.purgeable >= 50 * gb {
+        if let snapshots = timeMachine.snapshotDates, !snapshots.isEmpty, timeMachine.backupDriveMissing,
+           timeMachine.reclaimable >= 10 * gb, space.level >= 1 || timeMachine.reclaimable >= 50 * gb {
             out.append(Suggestion(
                 id: "tm-snapshots", thingID: nil, severity: .info, symbol: "clock.arrow.circlepath",
-                title: "Time Machine snapshots are holding about \(Format.bytes(r.space.purgeable))",
-                detail: "Time Machine's backup drive isn't connected, so it keeps hourly snapshots on this Mac instead, and anything deleted since stays on disk. Connecting the drive backs up and clears them. Deleting them frees the space now, but loses those restore points; backups on the drive aren't touched.",
-                evidence: ["\(r.snapshots) snapshot\(r.snapshots == 1 ? "" : "s")", "backup drive not connected"],
-                action: .deleteSnapshots, actionTitle: "Delete snapshots", notify: false, ignoreLabel: "Time Machine snapshots"))
+                title: "Local Time Machine snapshots may retain deleted files",
+                detail: "macOS estimates \(DiskSpace.formatted(timeMachine.reclaimable)) reclaimable across this volume. Deleting local snapshots removes those restore points. Check your backup before using this action.",
+                evidence: [timeMachine.description, "Backup drive disconnected"],
+                action: .deleteSnapshots, actionTitle: "Delete local snapshots", notify: false, ignoreLabel: "Time Machine snapshots"))
         }
         return out
     }

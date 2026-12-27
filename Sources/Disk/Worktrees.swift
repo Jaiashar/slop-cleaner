@@ -9,7 +9,7 @@ import Foundation
 /// - it hasn't been checked out, committed to or switched in the last 24 hours;
 /// - it has no changes and no new files, and every ignored file is either rebuildable (node_modules, build
 ///   output, caches) or an exact copy of the same file in the main folder (like a copied .env);
-/// - it holds no release build (.aab, .ipa, .xcarchive);
+/// - it holds no packaged build or release archive;
 /// - its commit is on the remote, and the work is finished: its pull request was merged or closed, it's merged
 ///   into the default branch, or (with GitHub's CLI available) it's pushed and untouched for 7 days.
 enum Worktrees {
@@ -23,12 +23,14 @@ enum Worktrees {
         ".kotlin", ".swiftpm", "xcuserdata", ".DS_Store", ".eslintcache", "tsconfig.tsbuildinfo",
     ]
     /// Release builds are kept even inside build folders: they may be the exact binary that shipped.
-    static let releaseExtensions: Set<String> = ["aab", "ipa", "xcarchive"]
+    static let releaseExtensions: Set<String> = ["apk", "aab", "ipa", "xcarchive", "dmg", "pkg"]
     /// Inside build folders, these are huge and never hold a release build, so the search skips them.
     static let skipWhenSearching: Set<String> = ["node_modules", ".gradle", "Pods", ".cxx", "intermediates", "generated",
                                                  "tmp", ".venv", "venv", "__pycache__", ".cache", "kotlin"]
     /// Worktrees another app creates and tracks itself.
-    static let managedByApps: [(marker: String, app: String)] = [("/.codex/", "Codex"), ("/Documents/Codex/", "Codex")]
+    static let managedByApps: [(marker: String, app: String)] = [
+        ("/.codex/", "Codex"), ("/.codex-worktrees/", "Codex"), ("/Documents/Codex/", "Codex"),
+    ]
 
     struct Entry: Equatable {
         var path: String
@@ -86,14 +88,15 @@ enum Worktrees {
         return (items, kept)
     }
 
-    static func check(_ e: Entry, repo: String, prs: PRs, ctx: Context) -> Verdict {
+    static func check(_ e: Entry, repo: String, prs: PRs, ctx: Context, measuredBytes: UInt64? = nil) -> Verdict {
         let path = e.path
         let fm = FileManager.default
-        if e.bare || path == repo || e.prunable || !fm.fileExists(atPath: path) { return .skip }
-        if ctx.skipPrefixes.contains(where: { path.hasPrefix($0) }) { return .skip }
-        guard isLinkedWorktree(path) else { return .skip }
-        if e.locked { return .keep("it's locked in git") }
+        if e.bare || path == repo || e.prunable || ctx.skipPrefixes.contains(where: { path.hasPrefix($0) }) { return .skip }
+        // Don't even open .git in a managed checkout. Documents may require
+        // interactive permission, which would stall the entire scheduled scan.
         if let m = managedByApps.first(where: { path.contains($0.marker) }) { return .keep("\(m.app) manages it") }
+        if e.locked { return .keep("it's locked in git") }
+        guard fm.fileExists(atPath: path), isLinkedWorktree(path) else { return .skip }
 
         let name = (path as NSString).lastPathComponent.lowercased()
         let branch = e.branch ?? ""
@@ -110,7 +113,7 @@ enum Worktrees {
         if ctx.now.timeIntervalSince(touched) < LeftoverKind.finishedWorktrees.minIdle { return .keep("used in the last day") }
 
         // Nothing in it that git or a rebuild can't bring back.
-        guard let status = Shell.run(git, ["-C", path, "status", "--porcelain=v1", "-z", "--ignored=traditional",
+        guard let status = Shell.run(git, ["--no-optional-locks", "-C", path, "status", "--porcelain=v1", "-z", "--ignored=traditional",
                                            "--untracked-files=normal"], timeout: 120), status.status == 0 else {
             return .keep("git couldn't read it")
         }
@@ -134,7 +137,9 @@ enum Worktrees {
         if let release = releaseBuild(in: rebuildDirs) { return .keep("it holds a release build (\(release))") }
 
         // The work is safe elsewhere.
-        let onRemote = !(Shell.run(git, ["-C", path, "branch", "-r", "--contains", "HEAD"], timeout: 60)?.output.trimmed ?? "").isEmpty
+        let localRefs = Shell.run(git, ["-C", repo, "for-each-ref", "--contains", e.head,
+                                        "--format=%(refname)", "refs/remotes/origin"], timeout: 60)
+        let onRemote = localRefs.map { $0.status == 0 && !$0.output.trimmed.isEmpty } ?? false
         let pushed = onRemote || prs.finishedHeads.contains(e.head)
         if !pushed { return .keep("it has commits that aren't pushed") }
         if prs.available, !branch.isEmpty, prs.open.contains(branch) { return .keep("its pull request is still open") }
@@ -149,10 +154,40 @@ enum Worktrees {
         }
         guard let finished else { return .keep("its work isn't merged yet") }
 
-        var l = Leftover(kind: .finishedWorktrees, path: path, bytes: DiskSize.of(path), lastUsed: touched,
+        var l = Leftover(kind: .finishedWorktrees, path: path, bytes: measuredBytes ?? DiskSize.of(path), lastUsed: touched,
                          note: "\(branch.isEmpty ? "detached" : branch) · \(finished)")
         l.repo = repo; l.branch = e.branch; l.head = e.head
         return .remove(l)
+    }
+
+    /// Tracking refs can outlive an upstream deletion or force-push. Use the currently advertised tips at removal.
+    static func originHeads(_ repo: String) -> [String: String] {
+        guard let result = Shell.run(git, ["-C", repo, "ls-remote", "--heads", "origin"], timeout: 25),
+              result.status == 0 else { return [:] }
+        var heads: [String: String] = [:]
+        for line in result.output.split(separator: "\n") {
+            let fields = line.split(separator: "\t")
+            if fields.count == 2, fields[1].hasPrefix("refs/heads/") {
+                heads[String(fields[1].dropFirst("refs/heads/".count))] = String(fields[0])
+            }
+        }
+        return heads
+    }
+
+    static func published(_ e: Entry, repo: String, heads: [String: String], prs: PRs) -> Bool {
+        if prs.finishedHeads.contains(e.head) || heads.values.contains(e.head) { return true }
+        guard !heads.isEmpty,
+              let refs = Shell.run(git, ["-C", repo, "for-each-ref", "--contains", e.head,
+                                         "--format=%(refname) %(objectname)", "refs/remotes/origin"], timeout: 30),
+              refs.status == 0 else { return false }
+        for row in refs.output.split(separator: "\n") {
+            let fields = row.split(separator: " ")
+            guard fields.count == 2, let live = heads[String(fields[0].dropFirst("refs/remotes/origin/".count))] else { continue }
+            if fields[1] == live || Shell.run(git, ["-C", repo, "merge-base", "--is-ancestor", e.head, live])?.status == 0 {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Bringing one back
@@ -184,9 +219,10 @@ enum Worktrees {
     // MARK: - Git facts
 
     static func list(repo: String) -> [Entry] {
-        guard let out = Shell.run(git, ["-C", repo, "worktree", "list", "--porcelain"], timeout: 60)?.output else { return [] }
+        guard let result = Shell.run(git, ["-C", repo, "worktree", "list", "--porcelain", "-z"], timeout: 60),
+              result.status == 0 else { return [] }
         var entries: [Entry] = [], cur: Entry? = nil
-        for line in out.components(separatedBy: "\n") {
+        for line in result.output.components(separatedBy: "\0") {
             if line.hasPrefix("worktree ") {
                 if let c = cur { entries.append(c) }
                 cur = Entry(path: String(line.dropFirst(9)))
@@ -212,7 +248,7 @@ enum Worktrees {
                   let json = try? JSONSerialization.jsonObject(with: Data(r.output.utf8)) as? [[String: Any]] else { return nil }
             return json
         }
-        guard let open = list("open", "headRefName", limit: 1000),
+        guard let open = list("open", "headRefName", limit: 1000), open.count < 1000,
               let merged = list("merged", "headRefName,headRefOid", limit: 5000),
               let closed = list("closed", "headRefName,headRefOid", limit: 5000) else { return PRs() }
         var p = PRs(available: true)
@@ -276,28 +312,32 @@ enum Worktrees {
         let mine = worktree + "/" + rel, main = repo + "/" + rel
         let fm = FileManager.default
         var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: mine, isDirectory: &isDir) else { return true }
+        guard fm.fileExists(atPath: mine, isDirectory: &isDir), BuildCleanup.unredirected(mine) else { return false }
         if !isDir.boolValue { return sameFile(mine, main) }
-        guard let e = fm.enumerator(atPath: mine) else { return false }
+        var complete = true
+        guard let e = fm.enumerator(at: URL(fileURLWithPath: mine), includingPropertiesForKeys: [],
+                                    errorHandler: { _, _ in complete = false; return false }) else { return false }
         var n = 0
-        while let f = e.nextObject() as? String {
-            var d: ObjCBool = false
-            guard fm.fileExists(atPath: mine + "/" + f, isDirectory: &d) else { continue }
-            if d.boolValue { continue }
+        for case let url as URL in e {
+            var st = stat()
+            guard lstat(url.path, &st) == 0 else { return false }
+            if st.st_mode & S_IFMT == S_IFDIR { continue }
+            guard st.st_mode & S_IFMT == S_IFREG else { return false }
             n += 1
-            if n > 200 || !sameFile(mine + "/" + f, main + "/" + f) { return false }
+            if n > 200 || !sameFile(url.path, main + url.path.dropFirst(mine.count)) { return false }
         }
-        return true
+        return complete
     }
 
     private static func sameFile(_ a: String, _ b: String) -> Bool {
         let fm = FileManager.default
-        guard let sa = (try? fm.attributesOfItem(atPath: a))?[.size] as? UInt64,
+        guard BuildCleanup.unredirected(b),
+              let sa = (try? fm.attributesOfItem(atPath: a))?[.size] as? UInt64,
               let sb = (try? fm.attributesOfItem(atPath: b))?[.size] as? UInt64, sa == sb, sa <= 1_048_576 else { return false }
         return fm.contentsEqual(atPath: a, andPath: b)
     }
 
-    /// The first release build (.aab, .ipa, .xcarchive) inside these build folders, if any.
+    /// The first packaged build or release archive inside these build folders, if any.
     static func releaseBuild(in dirs: [String]) -> String? {
         let fm = FileManager.default
         for dir in dirs {
@@ -340,9 +380,9 @@ enum Worktrees {
         return repos.sorted()
     }
 
-    static func liveContext(paths: DiskPaths = DiskPaths(), now: Date = Date()) -> Context {
+    static func liveContext(paths: DiskPaths = DiskPaths(), now: Date = Date(), processes: [ProcessSnapshot]? = nil) -> Context {
         var ctx = Context(now: now)
-        let procs = ProcessSampler().sample(now: now).filter { $0.uid == getuid() }
+        let procs = (processes ?? ProcessSampler().sample(now: now)).filter { $0.uid == getuid() }
         ctx.cwds = procs.compactMap(\.cwd)
         ctx.commandLines = procs.map { $0.args.joined(separator: " ") }
         ctx.lockWords = lockWords(QALocks().root)
